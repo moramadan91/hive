@@ -26,6 +26,8 @@ const add = (a: Use, u: any) => ({ input: a.input + (u.input_tokens || 0), outpu
 const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k` : String(n))
 const clock = (ms: number) => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60); return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}` }
 const hhmm = (iso?: string | number) => { if (!iso) return ''; const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+// reset time: clock today, otherwise "Dec 31"
+const when = (at: string | number) => { const ms = typeof at === 'string' ? Date.parse(at) : at; return ms - Date.now() > 86400000 ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : hhmm(ms) }
 const short = (s: string, n = 48) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t }
 const base = (p: string) => p.split('/').pop() || p
 const bar = (pct: number, w: number) => { const f = Math.round((Math.max(0, Math.min(100, pct)) / 100) * w); return ['█'.repeat(f), '░'.repeat(w - f)] as const }
@@ -426,6 +428,12 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
+    // one compact meter line: label, bar (max 20 wide), percent; 'cache' bars are good when high
+    const meter = (label: string, pct: number, w: number, kind: 'limit' | 'cache' = 'limit') => {
+      const [f, e] = bar(pct, Math.min(w, 20))
+      const color = kind === 'cache' ? 'success' : pct >= 90 ? 'error' : pct >= 70 ? 'warning' : 'success'
+      return <Text mono tabular>{label.padEnd(7)}<Text color={color}>{f}</Text><Text dimColor>{e}</Text> {pct}%</Text>
+    }
     await read($, tick)
     const r = await read($, run)
     const now = Date.now(), w = Math.max(10, Math.min(30, (e.viewport?.columns ?? 44) - 20))
@@ -541,20 +549,26 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Text bold>Claude limits</Text>
           {!r.limits.length && <Text dimColor>no reading yet (comes with the next reply)</Text>}
-          {r.limits.map(l => {
-            const [f, e2] = bar(l.pct, w)
-            return (
-              <Text mono tabular wrap="truncate-end">
-                {(l.kind === 'five_hour' ? '5-hour' : l.kind === 'seven_day' ? 'weekly' : l.kind).padEnd(7)}<Text color={l.pct >= 90 ? 'error' : l.pct >= 70 ? 'warning' : 'success'}>{f}</Text><Text dimColor>{e2}</Text> {l.pct}% <Text dimColor>left {Math.max(0, 100 - l.pct).toFixed(0)}%{l.resetsAt ? ` · resets ${hhmm(l.resetsAt)}` : ''}</Text>
-              </Text>
-            )
-          })}
-          {r.codexUsage && <Text mono tabular wrap="truncate-end">
-            Codex{r.codexUsage.windows.map(w => <Text> {w.label} <Text color={w.pct >= 90 ? 'error' : w.pct >= 70 ? 'warning' : 'success'}>{w.pct}%</Text>{w.resetsAt ? ` (resets ${w.resetsAt - Date.now() > 86400000 ? new Date(w.resetsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : hhmm(w.resetsAt)})` : ''} ·</Text>)}{r.codexUsage.plan ? ` ${r.codexUsage.plan}` : ''}{Date.now() - r.codexUsage.at > 600000 && <Text dimColor> as of {hhmm(r.codexUsage.at)}</Text>}
-          </Text>}
+          {r.limits.map(l => (
+            <Box flexDirection="column">
+              {meter((l.kind === 'five_hour' ? '5-hour' : l.kind === 'seven_day' ? 'weekly' : l.kind), l.pct, w)}
+              <Text dimColor mono>{'       '}left {Math.max(0, 100 - l.pct).toFixed(0)}%{l.resetsAt ? ` · resets ${when(l.resetsAt)}` : ''}</Text>
+            </Box>
+          ))}
+          {r.codexUsage && <Box flexDirection="column">
+            <Text bold>Codex</Text>
+            {r.codexUsage.windows.map(x => (
+              <Box flexDirection="column">
+                {meter(x.label, x.pct, w)}
+                <Text dimColor mono>{'       '}left {Math.max(0, 100 - x.pct).toFixed(0)}%{x.resetsAt ? ` · resets ${when(x.resetsAt)}` : ''}{r.codexUsage!.plan ? ` · ${r.codexUsage!.plan}` : ''}{Date.now() - r.codexUsage!.at > 600000 ? ` · as of ${hhmm(r.codexUsage!.at)}` : ''}</Text>
+              </Box>
+            ))}
+          </Box>}
           {r.museToday && <Box flexDirection="column">
-            <Text mono tabular wrap="truncate-end">Muse today {k(r.museToday.input)} in ({k(r.museToday.cached)} cached) · {k(r.museToday.output)} out · {r.museToday.runs} runs</Text>
-            <Text dimColor>Cost in EGP: dev.meta.ai/usage (up to 1 h delay)</Text>
+            <Text bold>Muse today</Text>
+            {meter('cached', r.museToday.input ? Math.round((r.museToday.cached / r.museToday.input) * 100) : 0, w, 'cache')}
+            <Text dimColor mono>{'       '}{k(r.museToday.input)} in · {k(r.museToday.output)} out · {r.museToday.runs} runs</Text>
+            <Text dimColor mono>{'       '}cost in EGP: dev.meta.ai/usage (≤1 h delay)</Text>
           </Box>}
         </Box>
       </Box>
