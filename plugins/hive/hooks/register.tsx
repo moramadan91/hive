@@ -17,14 +17,15 @@ const agentUse = new Map<string, { model: string; u: Use }[]>() // subagent id -
 const stepOf = new Map<string, number>() // subagent id -> plan step (from "S3 ..." in its description)
 const locks = new Set<string>()
 const handedOff = new Set<string>()
-let lastLocal = 0, lastOl = 0 // local jobs refresh <= every 4 s, Ollama <= every 10 s
+let lastLocal = 0, lastOl = 0, lastUse = 0 // local jobs refresh <= every 4 s, Ollama <= every 10 s, usage <= every 30 s
+const codexNoLimits = new Set<string>() // past-day Codex session files with no rate_limits
 
 const fam = (m = '') => (/muse/i.test(m) ? 'Muse' : /opus/i.test(m) ? 'Opus' : /sonnet/i.test(m) ? 'Sonnet' : /haiku/i.test(m) ? 'Haiku' : /gpt|codex|o\d/i.test(m) ? 'Codex' : m || '?')
 const ownerName = (o: Owner) => o[0]!.toUpperCase() + o.slice(1)
 const add = (a: Use, u: any) => ({ input: a.input + (u.input_tokens || 0), output: a.output + (u.output_tokens || 0), cacheRead: a.cacheRead + (u.cache_read_input_tokens || u.cached_input_tokens || u.cached || 0), cacheWrite: a.cacheWrite + (u.cache_creation_input_tokens || 0) })
 const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k` : String(n))
 const clock = (ms: number) => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60); return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}` }
-const hhmm = (iso?: string) => { if (!iso) return ''; const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+const hhmm = (iso?: string | number) => { if (!iso) return ''; const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
 const short = (s: string, n = 48) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t }
 const base = (p: string) => p.split('/').pop() || p
 const bar = (pct: number, w: number) => { const f = Math.round((Math.max(0, Math.min(100, pct)) / 100) * w); return ['█'.repeat(f), '░'.repeat(w - f)] as const }
@@ -225,6 +226,60 @@ async function poll($: EngineInterface, withUsage: boolean) {
   const usage = withUsage ? await $.session.usage() : undefined
   const t0 = Date.now()
   let lj: Run['local'], ol: Run['ollama']
+  let codexUsage: Run['codexUsage'], museToday: Run['museToday'], useChecked = false
+  if (t0 - lastUse >= 30000) {
+    lastUse = t0
+    useChecked = true
+    try {
+      const home = (await $.env.get('HOME')) || '/tmp'
+      const now = new Date(t0), codexRoot = `${home}/.codex/sessions`
+      const find = (v: any): any => v && typeof v === 'object' ? ('rate_limits' in v ? v.rate_limits : Object.values(v).map(find).find(x => x !== undefined)) : undefined
+      // newest session first; a failed run writes no rate_limits, so keep going back (at most 20 files over 8 days)
+      let read = 0
+      for (let days = 0; days <= 7 && !codexUsage && read < 20; days++) {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days)
+        const dir = `${codexRoot}/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
+        const files = (await $.fs.list(dir).catch(() => [])).filter(e => e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')).sort((a, b) => b.name.localeCompare(a.name))
+        for (const f of files) {
+          // past-day files no longer change: skip ones already known to have no rate_limits
+          if (codexUsage || read >= 20 || codexNoLimits.has(`${dir}/${f.name}`)) { if (codexUsage || read >= 20) break; continue }
+          read++
+          const lines = (await $.fs.read(`${dir}/${f.name}`)).split(/\r?\n/)
+          if (days > 0 && !lines.some(l => l.includes('"rate_limits"'))) codexNoLimits.add(`${dir}/${f.name}`)
+          for (let i = lines.length - 1; i >= 0; i--) {
+            if (!lines[i]!.includes('"rate_limits"')) continue
+            let parsed: any
+            try { parsed = JSON.parse(lines[i]!) } catch { continue }
+            const limits = find(parsed)
+            // windows vary by plan: plus = 5h + week, free = one 30-day window; label each by its length
+            const windows = [limits?.primary, limits?.secondary].filter((w: any) => w && w.used_percent != null).map((w: any) => ({ label: w.window_minutes === 300 ? '5h' : w.window_minutes === 10080 ? 'week' : w.window_minutes >= 1440 ? `${Math.round(w.window_minutes / 1440)}d` : `${Math.round(w.window_minutes / 60)}h`, pct: Number(w.used_percent), ...(w.resets_at != null ? { resetsAt: Number(w.resets_at) * 1000 } : {}) }))
+            if (!windows.length) continue
+            codexUsage = { windows, ...(limits.plan_type ? { plan: String(limits.plan_type) } : {}), ...(limits.credits?.balance != null ? { credits: String(limits.credits.balance) } : {}), at: parsed.timestamp ? Date.parse(parsed.timestamp) : t0 }
+            break
+          }
+        }
+      }
+    } catch { codexUsage = undefined }
+    try {
+      const home = (await $.env.get('HOME')) || '/tmp', day = new Date(t0)
+      const dir = `${home}/.local/share/muse/sessions/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
+      const sessions = await $.fs.list(dir)
+      const total = { input: 0, output: 0, cached: 0, runs: 0 }
+      for (const entry of sessions) {
+        try {
+          const file = `${dir}/${entry.name}/session.jsonl`, lines = (await $.fs.read(file)).split(/\r?\n/)
+          let found = false
+          for (const line of lines) if (line.includes('goal_usage_attribution') && line.includes('"reported":true')) try {
+            const e = JSON.parse(line).payload?.event
+            const q = e?.record?.quantity
+            if (e?.kind === 'goal_usage_attribution' && q?.reported === true) { total.input += Number(q.input_tokens || 0); total.output += Number(q.output_tokens || 0); total.cached += Number(q.cached_tokens || 0); found = true }
+          } catch {}
+          if (found) total.runs++
+        } catch {}
+      }
+      if (total.runs) museToday = total
+    } catch { museToday = undefined }
+  }
   if (t0 - lastLocal >= 4000) {
     lastLocal = t0
     try {
@@ -252,6 +307,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
       ...r, subs: [...keep, ...subs].slice(-8), byModel, at: Date.now(),
+      ...(useChecked ? { codexUsage, museToday } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
       ...(lj !== undefined ? { local: lj } : {}), ...(ol !== undefined ? { ollama: ol } : {}),
     }
@@ -493,6 +549,13 @@ export const register: Register = on => {
               </Text>
             )
           })}
+          {r.codexUsage && <Text mono tabular wrap="truncate-end">
+            Codex{r.codexUsage.windows.map(w => <Text> {w.label} <Text color={w.pct >= 90 ? 'error' : w.pct >= 70 ? 'warning' : 'success'}>{w.pct}%</Text>{w.resetsAt ? ` (resets ${w.resetsAt - Date.now() > 86400000 ? new Date(w.resetsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : hhmm(w.resetsAt)})` : ''} ·</Text>)}{r.codexUsage.plan ? ` ${r.codexUsage.plan}` : ''}{Date.now() - r.codexUsage.at > 600000 && <Text dimColor> as of {hhmm(r.codexUsage.at)}</Text>}
+          </Text>}
+          {r.museToday && <Box flexDirection="column">
+            <Text mono tabular wrap="truncate-end">Muse today {k(r.museToday.input)} in ({k(r.museToday.cached)} cached) · {k(r.museToday.output)} out · {r.museToday.runs} runs</Text>
+            <Text dimColor>Cost in EGP: dev.meta.ai/usage (up to 1 h delay)</Text>
+          </Box>}
         </Box>
       </Box>
     )
