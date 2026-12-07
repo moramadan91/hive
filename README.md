@@ -54,6 +54,7 @@ After an update, run `/plugin marketplace update hive` and `/plugin update hive@
 - **Claude Code** with plugin hooks support (the pane and the Codex tool use them).
 - **[Codex CLI](https://github.com/openai/codex)** logged in with your ChatGPT account, on your PATH. No API keys.
 - **Muse Code CLI** (optional) logged in with your Meta account. Hive uses `~/.local/bin/muse` unless `HIVE_MUSE_BIN` is set.
+- **[graphify](https://pypi.org/project/graphifyy/)** (optional): `uv tool install "graphifyy[mcp]"`. When a project has `graphify-out/`, the Haiku and Sonnet agents ask the graph before reading files, and the plugin's `graphify` MCP server serves it. Without it they read files as usual.
 
 Optional, in `~/.claude/settings.json` under `env`:
 - `HIVE_CODEX_MODEL`: the Codex model to use.
@@ -126,6 +127,7 @@ MIT
 - **Claude Code** بدعم plugin hooks (اللوحة وأداة Codex بيعتمدوا عليه).
 - **[Codex CLI](https://github.com/openai/codex)** مسجّل دخول بحساب ChatGPT بتاعك، وموجود في الـPATH. مفيش API keys.
 - **Muse Code CLI** (اختياري) مسجّل دخول بحساب Meta بتاعك. Hive بيستخدم `~/.local/bin/muse` إلا لو حطيت `HIVE_MUSE_BIN`.
+- **[graphify](https://pypi.org/project/graphifyy/)** (اختياري): `uv tool install "graphifyy[mcp]"`. لو المشروع فيه `graphify-out/`، الـagents بتوع Haiku وSonnet بيسألوا الجراف قبل ما يقروا الملفات، وسيرفر `graphify` اللي في البلاجن بيقدّمه. من غيره بيقروا الملفات عادي.
 
 اختياري، في `~/.claude/settings.json` تحت `env`:
 - `HIVE_CODEX_MODEL`: موديل Codex اللي عايزه.
