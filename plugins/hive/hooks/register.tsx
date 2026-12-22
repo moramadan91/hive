@@ -227,7 +227,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
   for (const list of agentUse.values()) for (const { model, u } of list) merge(model, u)
   const usage = withUsage ? await $.session.usage() : undefined
   const t0 = Date.now()
-  let codexUsage: Run['codexUsage'], museToday: Run['museToday'], useChecked = false
+  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], museToday: Run['museToday'], useChecked = false
   if (t0 - lastUse >= 30000) {
     lastUse = t0
     useChecked = true
@@ -262,6 +262,14 @@ async function poll($: EngineInterface, withUsage: boolean) {
       }
     } catch { codexUsage = undefined }
     try {
+      // Muse subscription allowance: `muse usage --json` (one network call, ~1.5 s, no model turn)
+      const home = (await $.env.get('HOME')) || '/tmp'
+      const out = await $.process.run([(await $.env.get('HIVE_MUSE_BIN')) || `${home}/.local/bin/muse`, 'usage', '--json'])
+      const a = out.exitCode === 0 ? JSON.parse(out.stdout).allowance : undefined
+      const windows = a ? [['window', a.window], ['week', a.weekly]].filter(([, w]: any) => w?.usedPercent != null).map(([label, w]: any) => ({ label, pct: Number(w.usedPercent), ...(w.resetsAtMs ? { resetsAt: Number(w.resetsAtMs) } : {}) })) : []
+      if (windows.length) museUsage = { windows, ...(a.tier ? { plan: String(a.tier) } : {}), at: Number(a.asOfMs) || t0 }
+    } catch { museUsage = undefined }
+    try {
       const home = (await $.env.get('HOME')) || '/tmp', day = new Date(t0)
       const dir = `${home}/.local/share/muse/sessions/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
       const sessions = await $.fs.list(dir)
@@ -285,7 +293,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
       ...r, subs: [...keep, ...subs].slice(-8), byModel, at: Date.now(),
-      ...(useChecked ? { codexUsage, museToday } : {}),
+      ...(useChecked ? { codexUsage, museUsage, museToday } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
     }
   })
@@ -523,6 +531,16 @@ export const register: Register = on => {
                 <Text dimColor mono>{'       '}left {Math.max(0, 100 - x.pct).toFixed(0)}%{x.resetsAt ? ` · resets ${when(x.resetsAt)}` : ''}{r.codexUsage!.plan ? ` · ${r.codexUsage!.plan}` : ''}{Date.now() - r.codexUsage!.at > 600000 ? ` · as of ${hhmm(r.codexUsage!.at)}` : ''}</Text>
               </Box>
             ))}
+          </Box>}
+          {r.museUsage && <Box flexDirection="column">
+            <Text bold>Muse</Text>
+            {r.museUsage.windows.map(x => (
+              <Box flexDirection="column">
+                {meter(x.label, x.pct, w)}
+                <Text dimColor mono>{'       '}left {Math.max(0, 100 - x.pct).toFixed(0)}%{x.resetsAt ? ` · resets ${when(x.resetsAt)}` : ''}</Text>
+              </Box>
+            ))}
+            {r.museUsage.plan && <Text dimColor mono>{'       '}{r.museUsage.plan}</Text>}
           </Box>}
           {r.museToday && <Box flexDirection="column">
             <Text bold>Muse today</Text>
