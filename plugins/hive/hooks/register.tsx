@@ -264,7 +264,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
   for (const list of agentUse.values()) for (const { model, u } of list) merge(model, u)
   const usage = withUsage ? await $.session.usage() : undefined
   const t0 = Date.now()
-  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], museToday: Run['museToday'], useChecked = false
+  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], useChecked = false
   if (t0 - lastUse >= 30000) {
     lastUse = t0
     useChecked = true
@@ -306,32 +306,13 @@ async function poll($: EngineInterface, withUsage: boolean) {
       const windows = a ? [['window', a.window], ['week', a.weekly]].filter(([, w]: any) => w?.usedPercent != null).map(([label, w]: any) => ({ label, pct: Number(w.usedPercent), ...(w.resetsAtMs ? { resetsAt: Number(w.resetsAtMs) } : {}) })) : []
       if (windows.length) museUsage = { windows, ...(a.tier ? { plan: String(a.tier) } : {}), at: Number(a.asOfMs) || t0 }
     } catch { museUsage = undefined }
-    try {
-      const home = (await $.env.get('HOME')) || '/tmp', day = new Date(t0)
-      const dir = `${home}/.local/share/muse/sessions/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
-      const sessions = await $.fs.list(dir)
-      const total = { input: 0, output: 0, cached: 0, runs: 0 }
-      for (const entry of sessions) {
-        try {
-          const file = `${dir}/${entry.name}/session.jsonl`, lines = (await $.fs.read(file)).split(/\r?\n/)
-          let found = false
-          for (const line of lines) if (line.includes('goal_usage_attribution') && line.includes('"reported":true')) try {
-            const e = JSON.parse(line).payload?.event
-            const q = e?.record?.quantity
-            if (e?.kind === 'goal_usage_attribution' && q?.reported === true) { total.input += Number(q.input_tokens || 0); total.output += Number(q.output_tokens || 0); total.cached += Number(q.cached_tokens || 0); found = true }
-          } catch {}
-          if (found) total.runs++
-        } catch {}
-      }
-      if (total.runs) museToday = total
-    } catch { museToday = undefined }
   }
   const blender = await blenders($)
   await update($, run, r => {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
       ...r, subs: [...keep, ...subs].slice(-8), byModel, blender, at: Date.now(),
-      ...(useChecked ? { codexUsage, museUsage, museToday } : {}),
+      ...(useChecked ? { codexUsage, museUsage } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
     }
   })
@@ -628,12 +609,6 @@ export const register: Register = on => {
               </Box>
             ))}
             {r.museUsage.plan && <Text dimColor mono>{'       '}{r.museUsage.plan}</Text>}
-          </Box>}
-          {r.museToday && <Box flexDirection="column">
-            <Text bold>Muse today</Text>
-            {meter('cached', r.museToday.input ? Math.round((r.museToday.cached / r.museToday.input) * 100) : 0, w, 'cache')}
-            <Text dimColor mono>{'       '}{k(r.museToday.input)} in · {k(r.museToday.output)} out · {r.museToday.runs} runs</Text>
-            <Text dimColor mono>{'       '}cost in EGP: dev.meta.ai/usage (≤1 h delay)</Text>
           </Box>}
         </Box>
       </Box>

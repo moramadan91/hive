@@ -22,7 +22,6 @@ export type Run = {
   codexUsage?: { windows: { label: string; pct: number; resetsAt?: number }[]; plan?: string; credits?: string; at: number }
   museUsage?: { windows: { label: string; pct: number; resetsAt?: number }[]; plan?: string; at: number }
   blender?: Blender[]
-  museToday?: { input: number; output: number; cached: number; runs: number }
   // this task: limits and per-model tokens when the plan was set, limits when its last step ended
   endedAt?: number; limits0: Limit[]; limits1?: Limit[]; base: Record<string, Use>; cost0?: number; cost1?: number
 }
