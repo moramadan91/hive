@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Ext, Owner, PlanStep, Run, StepStatus, Sub, Use } from '../types'
+import { BLENDER_PY } from './blender'
+import type { Blender, BlenderJob, Ext, Owner, PlanStep, Run, StepStatus, Sub, Use } from '../types'
 
 const PANE = 'hive'
 const TITLE = 'Hive'
@@ -18,6 +19,7 @@ const stepOf = new Map<string, number>() // subagent id -> plan step (from "S3 .
 const locks = new Set<string>()
 const handedOff = new Set<string>()
 let lastUse = 0 // usage refresh <= every 30 s
+const blenderSeen = new Map<number, number>() // Blender pid -> last time ps showed it
 const codexNoLimits = new Set<string>() // past-day Codex session files with no rate_limits
 
 const fam = (m = '') => (/muse/i.test(m) ? 'Muse' : /opus/i.test(m) ? 'Opus' : /sonnet/i.test(m) ? 'Sonnet' : /haiku/i.test(m) ? 'Haiku' : /gpt|codex|o\d/i.test(m) ? 'Codex' : m || '?')
@@ -210,6 +212,41 @@ async function runMuse($: EngineInterface, a: any) {
   ].join('\n') }
 }
 
+// "MM:SS", "HH:MM:SS" or "D-HH:MM:SS" from ps, in ms
+const etimeMs = (t: string) => { const [d, c] = t.includes('-') ? t.split('-') : ['0', t]; return (Number(d) * 86400 + c!.split(':').reduce((n, x) => n * 60 + Number(x), 0)) * 1000 }
+// Every Blender on this machine, whoever started it; the ones that ended stay 5 minutes.
+async function blenders($: EngineInterface): Promise<Blender[]> {
+  const dir = `${(await $.env.get('HOME')) || '/tmp'}/.claude/hive/blender`, now = Date.now(), out: Blender[] = []
+  const ps = await $.process.run(['ps', '-axo', 'pid=,etime=,%cpu=,command=']).catch(() => undefined)
+  const live = new Map<number, { startedAt: number; cpu: number; script: string }>()
+  for (const line of (ps?.stdout ?? '').split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+([\d.]+)\s+(\S*\/)?blender(\s.*)?$/i)
+    if (m) live.set(Number(m[1]), { startedAt: now - etimeMs(m[2]!), cpu: Math.round(Number(m[3])), script: m[5]?.match(/(?:-P|--python)\s+(?:\S*\/)?(\S+)/)?.[1] ?? m[5]?.match(/([^/\s]+\.blend)\b/)?.[1] ?? '' })
+  }
+  for (const f of await $.fs.list(dir).catch(() => [])) {
+    const pid = Number(f.name.match(/^(\d+)\.json$/)?.[1])
+    if (!pid) continue
+    try {
+      const b = JSON.parse(await $.fs.read(`${dir}/${f.name}`)), p = live.get(pid)
+      if (p) blenderSeen.set(pid, now)
+      // killed or crashed: no endedAt was written
+      const endedAt = b.endedAt ?? (p || !ps ? undefined : blenderSeen.get(pid) ?? b.at)
+      if (endedAt && now - endedAt > 300000) continue
+      out.push({ ...b, endedAt, report: true, cpu: p?.cpu, ...(endedAt && !b.endedAt && (b.job || !b.ui) ? { error: 'stopped before it finished' } : {}) })
+      live.delete(pid)
+    } catch {}
+  }
+  for (const [pid, p] of live) out.push({ pid, ...p, report: false })
+  return out.sort((a, b) => Number(!!a.endedAt) - Number(!!b.endedAt) || b.startedAt - a.startedAt).slice(0, 4)
+}
+// percent done; a bake has only the last run's time to go by, so it is an estimate that stops at 99
+const jobPct = (j: BlenderJob, now: number) => {
+  const part = j.samples ? (j.sample ?? 0) / j.samples : 0
+  if (j.frames) return Math.min(100, Math.round((((j.frame ?? 0) + part) / j.frames) * 100))
+  if (j.samples) return Math.round(part * 100)
+  return j.expectMs ? Math.min(99, Math.round(((now - j.startedAt) / j.expectMs) * 100)) : undefined
+}
+
 // Subagents, usage and limits: read every 2 s while Hive is on.
 async function poll($: EngineInterface, withUsage: boolean) {
   const agents = await $.agent.list()
@@ -289,10 +326,11 @@ async function poll($: EngineInterface, withUsage: boolean) {
       if (total.runs) museToday = total
     } catch { museToday = undefined }
   }
+  const blender = await blenders($)
   await update($, run, r => {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
-      ...r, subs: [...keep, ...subs].slice(-8), byModel, at: Date.now(),
+      ...r, subs: [...keep, ...subs].slice(-8), byModel, blender, at: Date.now(),
       ...(useChecked ? { codexUsage, museUsage, museToday } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
     }
@@ -302,6 +340,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'hive-pane', description: 'Show the Hive progress pane' })
+    await $.command.register({ name: 'hive-blender', description: 'Show Blender render and bake progress in the Hive pane (adds one startup script to Blender; "off" removes it)' })
     const step = { type: 'integer', description: 'The plan step this run belongs to (1-based); the pane marks it running, then done or failed.' }
     await $.tool.register({
       name: 'plan',
@@ -352,6 +391,28 @@ export const register: Register = on => {
     await update($, run, r => ({ ...r, on: true }))
     await $.ui.open({ id: PANE, title: TITLE })
     return { text: 'Hive pane opened.' }
+  })
+
+  on('command.run', { command: 'hive-blender' }, async ($, e) => {
+    const home = await $.env.get('HOME')
+    if (!home) return { text: 'HOME is not set.' }
+    const roots = [`${home}/Library/Application Support/Blender`, `${home}/.config/blender`]
+    const isVersion = (n: string) => /^\d+\.\d+$/.test(n)
+    const off = e.args.trim() === 'off', touched: string[] = []
+    // a Blender that was never opened has no user folder yet: take its version from the app
+    const app = (await $.fs.list('/Applications/Blender.app/Contents/Resources').catch(() => [])).map(f => f.name).filter(isVersion)
+    for (const [i, root] of roots.entries()) {
+      const versions = new Set([...(await $.fs.list(root).catch(() => [])).map(f => f.name).filter(isVersion), ...(i === 0 ? app : [])])
+      for (const v of versions) {
+        const dir = `${root}/${v}/scripts/startup`, file = `${dir}/hive_progress.py`
+        if (off) { if (await $.fs.exists(file)) { await $.process.run(['rm', file]); touched.push(file) } continue }
+        await $.process.run(['mkdir', '-p', dir])
+        await $.fs.write(file, BLENDER_PY)
+        touched.push(file)
+      }
+    }
+    if (!touched.length) return { text: off ? 'Blender progress was not installed.' : 'No Blender found. Open Blender once, then run /hive-blender again.' }
+    return { text: `Blender progress is ${off ? 'off' : 'on'}, from the next Blender start. ${off ? 'Removed' : 'Added'}:\n${touched.join('\n')}` }
   })
 
   on('tool.run', { tool: 'mcp__hive__plan' }, async ($, e) => {
@@ -472,6 +533,32 @@ export const register: Register = on => {
             <Text wrap="truncate-end"><Text color="warning">▶ {s.model}</Text><Text dimColor> {s.type.replace(/^hive:/, '')}{s.step ? ` S${s.step}` : ''}</Text> <Text dimColor mono tabular>{clock(now - s.startedAt)} · {k(s.tokens)}</Text> {s.label}</Text>
           ))}
         </Box>
+
+        {!!r.blender?.length && (
+          <Box flexDirection="column">
+            <Text bold>Blender</Text>
+            {r.blender.map(b => {
+              const j = b.endedAt ? undefined : b.job, pct = j ? jobPct(j, now) : undefined
+              const left = j?.frames || !j ? undefined : j.left || (!j.samples && j.expectMs && j.expectMs > now - j.startedAt ? clock(j.expectMs - (now - j.startedAt)) : undefined)
+              return (
+                <Box flexDirection="column">
+                  <Text wrap="truncate-end"><Text color={b.error ? 'error' : b.endedAt ? 'success' : 'warning'}>{!b.endedAt ? '▶' : b.error ? '✗' : '✓'}</Text> {b.script || 'Blender'} <Text dimColor mono tabular>{clock((b.endedAt ?? now) - b.startedAt)}{b.cpu !== undefined && !b.endedAt ? ` · CPU ${b.cpu}%` : ''}</Text></Text>
+                  {j && <Text wrap="truncate-end">{'  '}{j.kind} · {j.name} <Text dimColor mono tabular>{clock(now - j.startedAt)}</Text></Text>}
+                  {pct !== undefined && meter('', pct, w, 'cache')}
+                  {j && <Text dimColor mono wrap="truncate-end">{'       '}{[
+                    j.frames ? `frame ${Math.min((j.frame ?? 0) + 1, j.frames)}/${j.frames}` : '',
+                    j.samples ? `sample ${j.sample ?? 0}/${j.samples}` : j.now ?? '',
+                    left ? `${left} left` : '',
+                    j.samples || j.frames || j.kind !== 'bake' ? '' : j.expectMs ? 'estimate from last run' : 'first run: no estimate yet',
+                  ].filter(Boolean).join(' · ')}</Text>}
+                  {!j && !b.endedAt && <Text dimColor>{'  '}{!b.report ? 'no details: run /hive-blender once' : b.ui ? 'open, not rendering' : 'running the script (building the scene)'}</Text>}
+                  {b.error && <Text color="error" wrap="truncate-end">{'  '}{b.error}</Text>}
+                  {(b.done ?? []).slice(-3).map(d => <Text dimColor wrap="truncate-end">{'  '}{d.ok ? '✓' : '✗'} {d.kind} · {d.name} <Text mono tabular>{clock(d.ms)}</Text></Text>)}
+                </Box>
+              )
+            })}
+          </Box>
+        )}
 
         {(recent.length > 0 || subsDone.length > 0) && (
           <Box flexDirection="column">
