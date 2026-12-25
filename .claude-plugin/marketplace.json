@@ -7,7 +7,7 @@
     {
       "name": "hive",
       "source": "./plugins/hive",
-      "description": "One model conducts, the rest play: Opus plans, Haiku and Sonnet run the chores, Codex and Muse write and review code, with a live progress pane"
+      "description": "One model conducts, the rest play: Opus plans, Haiku and Sonnet run the chores, Codex, Muse and Antigravity write and review code, with a live progress pane"
     }
   ]
 }

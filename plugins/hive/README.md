@@ -6,6 +6,7 @@ A Claude Code plugin that splits the work between models to save tokens, with a 
 - **Haiku** (`hive:runner`) runs commands, tests, builds and searches.
 - **Sonnet** (`hive:worker`) handles multi-step chores that need judgement.
 - **Codex** (OpenAI) writes and fixes code, and reviews diffs read-only, through the `mcp__hive__codex` tool.
+- **Antigravity** (Google, optional) writes code or reviews read-only on Gemini models, through the `mcp__hive__antigravity` tool.
 
 The **Hive** pane shows the plan, which model works on what right now, Codex's files and commands, tokens per model, and your Claude 5-hour and weekly limits. It opens by itself when the plan is set. `/hive-pane` opens it by hand.
 
@@ -19,6 +20,7 @@ Type `/hive` in any chat, then say what you want built.
 
 ## Needs
 - `codex` CLI logged in with ChatGPT, on PATH. No API keys.
+- Optional: `agy` CLI, signed in once with `agy login`.
 - Optional env (in `~/.claude/settings.json` under `env`): `HIVE_CODEX_MODEL`, `HIVE_CODEX_PROVIDER` (for example `openai` when your Codex config points at another provider), `HIVE_CODEX_EFFORT` (default `medium`).
 - Haiku and Sonnet agents run with `effort: medium`.
 - Optional: `uv tool install "graphifyy[mcp]"`. When a project has `graphify-out/`, the agents ask the graph before reading files.

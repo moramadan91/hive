@@ -11,7 +11,7 @@ const fresh: Run = { on: false, title: '', startedAt: 0, steps: [], ext: [], sub
 const run = atom({ plugin: 'hive', key: 'run' } as const, fresh, { shape: 'run-2' })
 const tick = atom({ plugin: 'hive', key: 'tick' } as const, 0)
 
-const EXTERNAL = ['codex', 'muse'] as const
+const EXTERNAL = ['codex', 'muse', 'antigravity'] as const
 const OWNERS: Owner[] = ['opus', 'sonnet', 'haiku', ...EXTERNAL]
 const mainUse: Record<string, Use> = {} // main thread, per model
 const agentUse = new Map<string, { model: string; u: Use }[]>() // subagent id -> its usage, kept after it ends
@@ -212,6 +212,76 @@ async function runMuse($: EngineInterface, a: any) {
   ].join('\n') }
 }
 
+// Antigravity (Google's own `agy` CLI, the user's Google login) writes code or reviews read-only.
+// Only the unmodified CLI is started: Google's terms allow that and forbid using its login token elsewhere.
+async function runAntigravity($: EngineInterface, a: any) {
+  const cwd = String(a.cwd || ''), readonly = a.mode === 'review'
+  if (!cwd.startsWith('/')) return { result: 'cwd must be the absolute project path.' }
+  if (!readonly && !Array.isArray(a.files)) return { result: 'files must be provided in write mode.' }
+  const files: string[] = readonly ? [] : a.files.map((f: string) => (f.startsWith('/') ? f : `${cwd.replace(/\/$/, '')}/${f}`))
+  const home = (await $.env.get('HOME')) || '/tmp', lockDir = `${home}/.claude/hive/locks`
+  const bin = (await $.env.get('HIVE_ANTIGRAVITY_BIN')) || `${home}/.local/bin/agy`
+  const effort = a.effort || (await $.env.get('HIVE_ANTIGRAVITY_EFFORT')) || 'medium', model = await $.env.get('HIVE_ANTIGRAVITY_MODEL')
+  // proceed-in-sandbox, not an allow rule: command(*) would also approve commands that leave the sandbox
+  const settings = readonly ? { permissions: { deny: ['write_file(*)', 'command(*)'] } } : { enableTerminalSandbox: true, toolPermission: 'proceed-in-sandbox' }
+  // a denied request ends a headless run with no report, so say up front what is not available
+  const rules = readonly ? 'Read only: do not edit files or run commands. Give the review as your final answer.' : 'Commands run in a sandbox without network. Never ask to bypass it; report what it blocked instead.'
+  const argv = [bin, '-p', `${String(a.task)}\n\n${rules}`, '--output-format', 'stream-json', '--sandbox', '--settings', JSON.stringify(settings),
+    // a slug from `agy models` already names its effort, and agy refuses a second one
+    ...(model ? ['--model', model] : []), ...(/-(low|medium|high|xhigh)$/.test(model ?? '') ? [] : ['--effort', effort]), ...(readonly ? [] : ['--mode', 'accept-edits'])]
+  const held = new Map<string, string>(), changed = new Set<string>()
+  let id: string, buf = '', err = '', last = '', failure = 'no result', code: number | null = null
+  try {
+    if (files.length) await $.process.run(['mkdir', '-p', lockDir])
+    for (const f of files) {
+      const l = `${lockDir}/${f.replace(/[^a-zA-Z0-9]+/g, '_').slice(-120)}`
+      if (locks.has(f) || (await $.process.run(['mkdir', l])).exitCode !== 0) return { result: `LOCKED: ${f} is being written by another worker. Wait for it or pick other files.` }
+      locks.add(f); held.set(f, l)
+    }
+    id = await startExt($, 'antigravity', { ...a, files })
+    try {
+      const p = $.process.spawn({ argv, cwd, input: '' })
+      while (true) {
+        const n = await p.next()
+        if (n.done) buf += '\n'
+        else if (n.value.stream === 'stderr') { err = (err + n.value.text).slice(-3000); continue }
+        else buf += n.value.text
+        const lines = buf.split('\n'); buf = lines.pop() || ''
+        for (const line of lines) {
+          let ev: any; try { ev = JSON.parse(line) } catch { continue }
+          const s = ev?.step_update, r = ev?.result
+          if (s?.step_type === 'tool') {
+            const t = s.tool_info || {}, path = t.parameters?.Path, shell = s.tool_name === 'run_command'
+            if (s.state === 'DONE' && typeof path === 'string' && /edit|write|replace|delete/.test(s.tool_name) && !path.includes('/.gemini/')) changed.add(path)
+            const now = short(shell ? `running ${t.parameters?.CommandLine ?? ''}` : `${s.tool_name}${typeof path === 'string' ? ` ${base(path)}` : ''}`, 48)
+            await patchExt($, id, x => ({ now, files: [...changed], cmds: x.cmds + (shell && s.state === 'DONE' ? 1 : 0) }))
+          } else if (s?.text_delta) await patchExt($, id, () => ({ now: short(s.text_delta, 50) }))
+          if (s?.usage && s.state === 'DONE') await patchExt($, id, x => ({ tokensIn: x.tokensIn + (s.usage.input_tokens || 0), tokensOut: x.tokensOut + (s.usage.output_tokens || 0), model: model || 'antigravity' }))
+          if (r) {
+            last = r.response || ''
+            const denied = (r.denied_actions || []).map((d: any) => d.action).join(', ')
+            // a run stopped by a denied permission still says SUCCESS, with an empty response
+            failure = r.status !== 'SUCCESS' ? String(r.error || r.status) : !last && denied ? `permission denied: ${denied}` : ''
+          }
+        }
+        if (n.done) { code = n.value.code; break }
+      }
+    } catch (e: any) { err += `\n${e?.message || e}` }
+  } finally {
+    for (const [f, l] of held) { locks.delete(f); await $.process.run(['rmdir', l]) }
+  }
+  const ok = code === 0 && !failure
+  await patchExt($, id, () => ({ endedAt: Date.now(), ok, now: ok ? 'finished' : `failed (${short(failure || `exit ${code}`, 40)})` }))
+  await setStep($, a.step, ok ? 'done' : 'failed')
+  const x = (await read($, run)).ext.find(e => e.id === id)
+  return { result: [
+    ok ? 'Antigravity finished.' : `Antigravity FAILED (exit ${code})${failure ? `: ${failure}` : ''}. stderr tail:\n${err.slice(-1200)}`,
+    `Files changed: ${[...changed].join(', ') || 'none reported'}`,
+    `Tokens: ${x?.tokensIn ?? 0} in / ${x?.tokensOut ?? 0} out`,
+    'Report:', last || '(no final message)',
+  ].join('\n') }
+}
+
 // "MM:SS", "HH:MM:SS" or "D-HH:MM:SS" from ps, in ms
 const etimeMs = (t: string) => { const [d, c] = t.includes('-') ? t.split('-') : ['0', t]; return (Number(d) * 86400 + c!.split(':').reduce((n, x) => n * 60 + Number(x), 0)) * 1000 }
 // Every Blender on this machine, whoever started it; the ones that ended stay 5 minutes.
@@ -264,7 +334,7 @@ async function poll($: EngineInterface, withUsage: boolean) {
   for (const list of agentUse.values()) for (const { model, u } of list) merge(model, u)
   const usage = withUsage ? await $.session.usage() : undefined
   const t0 = Date.now()
-  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], useChecked = false
+  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], antigravityUsage: Run['antigravityUsage'], useChecked = false
   if (t0 - lastUse >= 30000) {
     lastUse = t0
     useChecked = true
@@ -306,13 +376,21 @@ async function poll($: EngineInterface, withUsage: boolean) {
       const windows = a ? [['window', a.window], ['week', a.weekly]].filter(([, w]: any) => w?.usedPercent != null).map(([label, w]: any) => ({ label, pct: Number(w.usedPercent), ...(w.resetsAtMs ? { resetsAt: Number(w.resetsAtMs) } : {}) })) : []
       if (windows.length) museUsage = { windows, ...(a.tier ? { plan: String(a.tier) } : {}), at: Number(a.asOfMs) || t0 }
     } catch { museUsage = undefined }
+    try {
+      // Antigravity quota: `agy usage` (~2 s, no model turn); /dev/null because each call would leave a log file
+      const home = (await $.env.get('HOME')) || '/tmp'
+      const out = await $.process.run([(await $.env.get('HIVE_ANTIGRAVITY_BIN')) || `${home}/.local/bin/agy`, '--log-file', '/dev/null', 'usage', '--json'])
+      const groups: any[] = out.exitCode === 0 ? JSON.parse(out.stdout).command?.data?.groups ?? [] : []
+      const windows = groups.flatMap(g => (g.buckets || []).filter((b: any) => b.remaining_fraction != null).map((b: any) => ({ label: b.window === 'weekly' ? 'week' : String(b.window), group: String(g.name), pct: Math.round((1 - b.remaining_fraction) * 100), ...(b.reset_time ? { resetsAt: Date.parse(b.reset_time) } : {}) })))
+      if (windows.length) antigravityUsage = { windows, at: t0 }
+    } catch { antigravityUsage = undefined }
   }
   const blender = await blenders($)
   await update($, run, r => {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
       ...r, subs: [...keep, ...subs].slice(-8), byModel, blender, at: Date.now(),
-      ...(useChecked ? { codexUsage, museUsage } : {}),
+      ...(useChecked ? { codexUsage, museUsage, antigravityUsage } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
     }
   })
@@ -325,7 +403,7 @@ export const register: Register = on => {
     const step = { type: 'integer', description: 'The plan step this run belongs to (1-based); the pane marks it running, then done or failed.' }
     await $.tool.register({
       name: 'plan',
-      description: 'Hive: set the plan shown in the live pane (replaces the current one). Each step has an owner: opus (decisions, review), sonnet (multi-step chores), haiku (commands, tests, reads), codex (writes code), muse (writes code in parallel with codex, or reviews).',
+      description: 'Hive: set the plan shown in the live pane (replaces the current one). Each step has an owner: opus (decisions, review), sonnet (multi-step chores), haiku (commands, tests, reads), codex (writes code), muse and antigravity (write code in parallel with codex, or review).',
       inputSchema: { type: 'object', required: ['title', 'steps'], properties: {
         title: { type: 'string' },
         steps: { type: 'array', items: { type: 'object', required: ['title', 'owner'], properties: { title: { type: 'string' }, owner: { type: 'string', enum: OWNERS } } } },
@@ -353,6 +431,18 @@ export const register: Register = on => {
         task: { type: 'string', description: 'The full ticket or what to review.' },
         cwd: { type: 'string', description: 'Absolute project path.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files (or folders) Muse may write, relative to cwd. Required in write mode.' },
+        mode: { type: 'string', enum: ['write', 'review'] },
+        effort: { type: 'string', enum: ['low', 'medium', 'high'] },
+        step,
+      } },
+    })
+    await $.tool.register({
+      name: 'antigravity',
+      description: 'Hive: have Antigravity (Google, the user\'s Google login, Gemini models) write or fix code (mode "write", default) or review read-only (mode "review"). Runs in parallel with Codex and Muse on different files. Its commands run in a sandbox without network. Blocks until it ends and returns its report, files changed and tokens.',
+      inputSchema: { type: 'object', required: ['task', 'cwd'], properties: {
+        task: { type: 'string', description: 'The full ticket or what to review.' },
+        cwd: { type: 'string', description: 'Absolute project path.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files (or folders) Antigravity may write, relative to cwd. Required in write mode.' },
         mode: { type: 'string', enum: ['write', 'review'] },
         effort: { type: 'string', enum: ['low', 'medium', 'high'] },
         step,
@@ -418,6 +508,7 @@ export const register: Register = on => {
   })
   on('tool.run', { tool: 'mcp__hive__codex' }, ($, e) => runCodex($, e))
   on('tool.run', { tool: 'mcp__hive__muse' }, ($, e) => runMuse($, e))
+  on('tool.run', { tool: 'mcp__hive__antigravity' }, ($, e) => runAntigravity($, e))
 
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
@@ -468,9 +559,6 @@ export const register: Register = on => {
     const [pf, pe] = bar(r.steps.length ? (done / r.steps.length) * 100 : 0, w)
     const icon = (s: StepStatus) => (s === 'done' ? '✓' : s === 'running' ? '▶' : s === 'failed' ? '✗' : s === 'skipped' ? '–' : '·')
     const iconColor = (s: StepStatus) => (s === 'done' ? 'success' : s === 'running' ? 'warning' : s === 'failed' ? 'error' : undefined)
-    const totalTok = Object.values(r.byModel).reduce((n, u) => n + u.input + u.output + u.cacheRead + u.cacheWrite, 0)
-    const models = ['Opus', 'Sonnet', 'Haiku', ...Object.keys(r.byModel).filter(m => !['Opus', 'Sonnet', 'Haiku'].includes(m))]
-    const extTok = (who: Ext['who']) => r.ext.filter(x => x.who === who).reduce((a, x) => ({ i: a.i + x.tokensIn, o: a.o + x.tokensOut }), { i: 0, o: 0 })
     return (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="column">
@@ -573,16 +661,6 @@ export const register: Register = on => {
         })()}
 
         <Box flexDirection="column">
-          <Text bold>Session tokens <Text dimColor>(estimate)</Text></Text>
-          {models.filter(m => r.byModel[m]).map(m => {
-            const u = r.byModel[m]!, all = u.input + u.output + u.cacheRead + u.cacheWrite
-            return <Text mono tabular wrap="truncate-end">{m.padEnd(7)}{k(u.input + u.cacheWrite).padStart(6)} in {k(u.cacheRead).padStart(6)} cached {k(u.output).padStart(6)} out <Text dimColor>{totalTok ? Math.round((all / totalTok) * 100) : 0}%</Text></Text>
-          })}
-          {EXTERNAL.map(who => { const t = extTok(who); return t.i + t.o > 0 ? <Text key={who} mono tabular>{ownerName(who).padEnd(7)}{k(t.i).padStart(6)} in {''.padStart(13)}{k(t.o).padStart(6)} out <Text dimColor>own plan</Text></Text> : null })}
-          {r.costUsd !== undefined && <Text dimColor>Claude session ~${r.costUsd.toFixed(2)} (estimate, not your bill)</Text>}
-        </Box>
-
-        <Box flexDirection="column">
           <Text bold>Claude limits</Text>
           {!r.limits.length && <Text dimColor>no reading yet (comes with the next reply)</Text>}
           {r.limits.map(l => (
@@ -609,6 +687,15 @@ export const register: Register = on => {
               </Box>
             ))}
             {r.museUsage.plan && <Text dimColor mono>{'       '}{r.museUsage.plan}</Text>}
+          </Box>}
+          {r.antigravityUsage && <Box flexDirection="column">
+            <Text bold>Antigravity</Text>
+            {r.antigravityUsage.windows.map(x => (
+              <Box flexDirection="column">
+                {meter(x.label, x.pct, w)}
+                <Text dimColor mono>{'       '}left {100 - x.pct}%{x.resetsAt ? ` · resets ${when(x.resetsAt)}` : ''} · {x.group}</Text>
+              </Box>
+            ))}
           </Box>}
         </Box>
       </Box>
