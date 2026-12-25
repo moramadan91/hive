@@ -8,7 +8,7 @@ A Claude Code plugin that splits the work between models to save tokens, with a 
 - **Codex** (OpenAI) writes and fixes code, and reviews diffs read-only, through the `mcp__hive__codex` tool.
 - **Antigravity** (Google, optional) writes code or reviews read-only on Gemini models, through the `mcp__hive__antigravity` tool.
 
-The **Hive** pane shows the plan, which model works on what right now, Codex's files and commands, tokens per model, and your Claude 5-hour and weekly limits. It opens by itself when the plan is set. `/hive-pane` opens it by hand.
+The **Hive** pane shows the plan, which model works on what right now, Codex's files and commands, and your Claude 5-hour and weekly limits. It opens by itself when the plan is set. `/hive-pane` opens it by hand.
 
 **Blender progress:** run `/hive-blender` once. It adds one file, `hive_progress.py`, to Blender's user startup scripts, and the pane then shows every render (samples, frames, time left), bake and export, whoever started it. Blender reports nothing during a scripted bake, so its percentage is an estimate from the last run. `/hive-blender off` removes the file. Runs with `--factory-startup` show only the script name, time and CPU.
 

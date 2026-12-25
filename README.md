@@ -23,14 +23,14 @@ The loop:
 1. You say what to build. Claude makes a **plan** with a short title and steps, and each step has an owner.
 2. Claude hands each step to its owner. Codex, Muse and Antigravity get a ticket with the files they may write; those files are locked while they run.
 3. Claude checks every report: it has Haiku run the tests and `git diff --stat`, reads the parts that matter, and sends failures back to the same owner.
-4. At the end the pane shows the task report: time, Claude limits before and after, tokens per model.
+4. At the end the pane shows the task report: time, Claude limits before and after.
 
 ## The pane
 
 The **Hive** pane shows, live:
 - the plan, each step's owner and timer, overall percent and elapsed time;
 - who is working now: Codex's file and command, Muse's files, each subagent's model, task and tokens;
-- this task's Claude 5-hour and weekly limit before and after, and tokens per model;
+- this task's Claude 5-hour and weekly limit before and after;
 - your current Claude, Codex, Muse and Antigravity limits.
 
 Open it with `/hive-pane`. Turn the workflow on with `/hive`.
@@ -99,14 +99,14 @@ MIT
 1. انت بتقول عايز إيه. Claude يعمل **خطة** فيها عنوان قصير وخطوات، وكل خطوة ليها صاحب.
 2. Claude بيدّي كل خطوة لصاحبها. Codex وMuse وAntigravity بياخدوا تذكرة فيها الملفات اللي مسموح لهم يكتبوها، والملفات دي بتتقفل وهما شغّالين.
 3. Claude بيراجع كل تقرير: بيخلّي Haiku يشغّل التستات و`git diff --stat`، وبيقرا الأجزاء المهمة، ولو فيه فشل بيرجّعه لنفس الصاحب.
-4. في الآخر اللوحة بتوريك تقرير المهمة: الوقت، حدود Claude قبل وبعد، والتوكنز لكل موديل.
+4. في الآخر اللوحة بتوريك تقرير المهمة: الوقت، حدود Claude قبل وبعد.
 
 ## اللوحة (The pane)
 
 لوحة **Hive** بتوريك وانت شغّال:
 - الخطة، وصاحب كل خطوة وعدّادها، ونسبة الإنجاز الكلية والوقت اللي فات؛
 - مين شغّال دلوقتي: الملف والأمر بتوع Codex، ملفات Muse، موديل وشغل وتوكنز كل subagent؛
-- حدود Claude لمدة 5 ساعات وأسبوعية للمهمة دي قبل وبعد، والتوكنز لكل موديل؛
+- حدود Claude لمدة 5 ساعات وأسبوعية للمهمة دي قبل وبعد؛
 - حدودك الحالية في Claude وCodex وMuse وAntigravity.
 
 افتح اللوحة بـ`/hive-pane`، وشغّل النظام بـ`/hive`.

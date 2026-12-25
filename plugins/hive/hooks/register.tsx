@@ -653,8 +653,6 @@ export const register: Register = on => {
                   {l.delta !== undefined && <Text color={l.delta > 5 ? 'warning' : 'success'}> {l.delta >= 0 ? '+' : ''}{l.delta}%</Text>}
                 </Text>
               ))}
-              {t.used.map(([m, u]) => <Text mono tabular wrap="truncate-end">{m.padEnd(7)}{k(u.input + u.cacheWrite + u.cacheRead).padStart(6)} in {k(u.output).padStart(6)} out</Text>)}
-              {t.ext.map(([m, x]) => <Text mono tabular>{m.padEnd(7)}{k(x.i).padStart(6)} in {k(x.o).padStart(6)} out <Text dimColor>own plan</Text></Text>)}
               {t.cost !== undefined && <Text dimColor>Claude ~${t.cost.toFixed(2)} this task (estimate)</Text>}
             </Box>
           )
