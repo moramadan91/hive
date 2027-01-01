@@ -12,6 +12,12 @@ Load the tools in one call: ToolSearch `select:mcp__hive__plan,mcp__hive__step,m
 If the user's request is not clear yet, ask before planning.
 
 ## 2. Plan (you)
+First read the newest "Hive live limits" note: it comes with every user message, and every worker's report ends with fresh limits. Decide from it, do not test a worker to find out.
+- FULL: never give it a step before its reset time. Its work goes to the next free worker: Codex, then Muse, then Antigravity, then `sonnet`.
+- NEARLY OUT: one small task at most, never a big or multi-file one.
+- "no reading": that CLI is missing, signed out or offline. Prefer another worker.
+- If a limit changes mid-task, move the remaining steps before starting them.
+
 Read only what you need to decide. Call `mcp__hive__plan` with a short title and the steps. Each step names its owner:
 - `codex`: writing, editing, refactoring or bug-fixing code. Name the files.
 - `codex`, review: also for independent reviews of diffs. Say "review only, edit nothing" and pass `files: []`.
@@ -21,7 +27,7 @@ Read only what you need to decide. Call `mcp__hive__plan` with a short title and
 - `sonnet`: multi-step chores that need judgement but write no product code, such as a migration checklist or doc updates.
 - `opus`: only decisions, design and the final review (you).
 
-The plan tool returns the Claude limits before the task: tell the user them in one line. When the last step ends, `mcp__hive__step` returns the task report (time, limits before and after, tokens per model): give it to the user in short.
+The plan tool returns every model's limits: tell the user them in one line. When the last step ends, `mcp__hive__step` returns the task report (time, limits before and after, tokens per model): give it to the user in short.
 
 ## 3. Delegate
 - **Codex**: call `mcp__hive__codex` with `{ task, files, cwd, step }`. Write the task like a ticket: goal, files, constraints, done criteria, and "report what you changed". `files` lists the files Codex may write; they are locked while it runs. Run two Codex calls in parallel only on different files.

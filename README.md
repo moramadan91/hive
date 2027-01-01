@@ -33,6 +33,8 @@ The **Hive** pane shows, live:
 - this task's Claude 5-hour and weekly limit before and after;
 - your current Claude, Codex, Muse and Antigravity limits.
 
+Claude sees those limits too, beside every message you send: who is free, who is nearly out, who is full and until when. So it picks a worker that can do the job before it plans. The readings come from each CLI itself and use no tokens; Codex needs a version with `codex app-server`.
+
 Open it with `/hive-pane`. Turn the workflow on with `/hive`.
 
 ## Install
@@ -108,6 +110,8 @@ MIT
 - مين شغّال دلوقتي: الملف والأمر بتوع Codex، ملفات Muse، موديل وشغل وتوكنز كل subagent؛
 - حدود Claude لمدة 5 ساعات وأسبوعية للمهمة دي قبل وبعد؛
 - حدودك الحالية في Claude وCodex وMuse وAntigravity.
+
+وClaude نفسه بيشوف الحدود دي مع كل رسالة بتبعتها: مين فاضي، مين قرّب يخلص، ومين واقف ولحد إمتى. فبيختار اللي يقدر يشيل الشغل قبل ما يخطط. القراءة جاية من كل CLI نفسه ومن غير أي توكنز، وCodex محتاج إصدار فيه `codex app-server`.
 
 افتح اللوحة بـ`/hive-pane`، وشغّل النظام بـ`/hive`.
 

@@ -18,9 +18,9 @@ const agentUse = new Map<string, { model: string; u: Use }[]>() // subagent id -
 const stepOf = new Map<string, number>() // subagent id -> plan step (from "S3 ..." in its description)
 const locks = new Set<string>()
 const handedOff = new Set<string>()
-let lastUse = 0 // usage refresh <= every 30 s
+let lastUse = 0 // when the workers' limits were last read
+let reading: Promise<void> | undefined // one read at a time; callers share it
 const blenderSeen = new Map<number, number>() // Blender pid -> last time ps showed it
-const codexNoLimits = new Set<string>() // past-day Codex session files with no rate_limits
 
 const fam = (m = '') => (/muse/i.test(m) ? 'Muse' : /opus/i.test(m) ? 'Opus' : /sonnet/i.test(m) ? 'Sonnet' : /haiku/i.test(m) ? 'Haiku' : /gpt|codex|o\d/i.test(m) ? 'Codex' : m || '?')
 const ownerName = (o: Owner) => o[0]!.toUpperCase() + o.slice(1)
@@ -317,6 +317,71 @@ const jobPct = (j: BlenderJob, now: number) => {
   return j.expectMs ? Math.min(99, Math.round(((now - j.startedAt) / j.expectMs) * 100)) : undefined
 }
 
+// Live limits of the three workers, straight from their own CLIs: no model turn, no tokens, ~2 s.
+const windowName = (min: number) => (min === 300 ? '5h' : min === 10080 ? 'week' : min >= 1440 ? `${Math.round(min / 1440)}d` : `${Math.round(min / 60)}h`)
+async function codexLimits($: EngineInterface): Promise<Run['codexUsage']> {
+  // the app-server quits when its input closes, so sleep holds it open; that is also the time limit
+  const ask = ['{"id":1,"method":"initialize","params":{"clientInfo":{"name":"hive","version":"0"}}}', '{"method":"initialized"}', '{"id":2,"method":"account/rateLimits/read"}']
+  let buf = ''
+  for await (const { stream, text } of $.process.spawn({ argv: ['sh', '-c', `(printf '%s\\n' "$@"; sleep 8) | codex app-server`, 'sh', ...ask] })) {
+    if (stream !== 'stdout') continue
+    buf += text
+    const line = buf.split('\n').slice(0, -1).find(l => l.startsWith('{"id":2,'))
+    if (!line) continue
+    const l = JSON.parse(line).result?.rateLimits
+    // windows vary by plan: plus = 5h + week, free and go = one 30-day window; label each by its length
+    const windows = [l?.primary, l?.secondary].filter((w: any) => w?.usedPercent != null).map((w: any) => ({ label: windowName(w.windowDurationMins), pct: Number(w.usedPercent), ...(w.resetsAt ? { resetsAt: Number(w.resetsAt) * 1000 } : {}) }))
+    return windows.length ? { windows, ...(l.planType ? { plan: String(l.planType) } : {}), ...(Number(l.credits?.balance) > 0 ? { credits: String(l.credits.balance) } : {}), at: Date.now() } : undefined
+  }
+}
+async function museLimits($: EngineInterface): Promise<Run['museUsage']> {
+  const home = (await $.env.get('HOME')) || '/tmp'
+  const out = await $.process.run([(await $.env.get('HIVE_MUSE_BIN')) || `${home}/.local/bin/muse`, 'usage', '--json'], { timeoutMs: 8000 })
+  const a = out.exitCode === 0 ? JSON.parse(out.stdout).allowance : undefined
+  const windows = a ? [['window', a.window], ['week', a.weekly]].filter(([, w]: any) => w?.usedPercent != null).map(([label, w]: any) => ({ label, pct: Number(w.usedPercent), ...(w.resetsAtMs ? { resetsAt: Number(w.resetsAtMs) } : {}) })) : []
+  return windows.length ? { windows, ...(a.tier ? { plan: String(a.tier) } : {}), at: Number(a.asOfMs) || Date.now() } : undefined
+}
+async function antigravityLimits($: EngineInterface): Promise<Run['antigravityUsage']> {
+  // /dev/null because each call would leave a log file
+  const home = (await $.env.get('HOME')) || '/tmp'
+  const out = await $.process.run([(await $.env.get('HIVE_ANTIGRAVITY_BIN')) || `${home}/.local/bin/agy`, '--log-file', '/dev/null', 'usage', '--json'], { timeoutMs: 8000 })
+  const groups: any[] = out.exitCode === 0 ? JSON.parse(out.stdout).command?.data?.groups ?? [] : []
+  const windows = groups.flatMap(g => (g.buckets || []).filter((b: any) => b.remaining_fraction != null).map((b: any) => ({ label: b.window === 'weekly' ? 'week' : String(b.window), group: String(g.name), pct: Math.round((1 - b.remaining_fraction) * 100), ...(b.reset_time ? { resetsAt: Date.parse(b.reset_time) } : {}) })))
+  return windows.length ? { windows, at: Date.now() } : undefined
+}
+const readLimits = ($: EngineInterface) => reading ??= (async () => {
+  const none = () => undefined // missing CLI, signed out or offline: "no reading", never an old number
+  const [codexUsage, museUsage, antigravityUsage] = await Promise.all([codexLimits($).catch(none), museLimits($).catch(none), antigravityLimits($).catch(none)])
+  await update($, run, r => ({ ...r, codexUsage, museUsage, antigravityUsage }))
+})().finally(() => { lastUse = Date.now(); reading = undefined })
+
+// One line per model for the main model: who is free, who is nearly out, who is full and until when.
+function limitsText(r: Run) {
+  type W = { label: string; pct: number; resetsAt?: number | string }
+  const row = (name: string, windows: W[] | undefined, credits?: string) => {
+    if (!windows?.length) return `${name}: no reading`
+    const top = Math.max(...windows.map(w => w.pct))
+    const state = top >= 100 ? (credits ? 'FULL, only paid credits left, ask the user first' : 'FULL, do not use') : top >= 90 ? 'NEARLY OUT, small tasks only' : 'available'
+    return `${name}: ${state} (${windows.map(w => `${w.label} ${Math.max(0, Math.round(100 - w.pct))}% left${w.resetsAt ? `, resets ${when(w.resetsAt)}` : ''}`).join('; ')})`
+  }
+  return [
+    row('Claude (you, Sonnet, Haiku)', r.limits.map(l => ({ label: limName(l.kind), pct: l.pct, resetsAt: l.resetsAt }))),
+    row('Codex', r.codexUsage?.windows, r.codexUsage?.credits),
+    row('Muse', r.museUsage?.windows),
+    // each model group has its own quota: one full group does not stop the others
+    ...(r.antigravityUsage ? [...new Set(r.antigravityUsage.windows.map(w => w.group))].map(g => row(`Antigravity, ${g}`, r.antigravityUsage!.windows.filter(w => w.group === g))) : [row('Antigravity', undefined)]),
+  ].join('\n')
+}
+// a worker's report, then what is left after it
+async function report($: EngineInterface, ran: Promise<{ result: string }>) {
+  const { result } = await ran
+  try {
+    await reading // one that began before the worker ended has the old numbers
+    await readLimits($)
+    return { result: `${result}\n\nLimits now:\n${limitsText(await read($, run))}` }
+  } catch { return { result } } // never lose the worker's report over a reading
+}
+
 // Subagents, usage and limits: read every 2 s while Hive is on.
 async function poll($: EngineInterface, withUsage: boolean) {
   const agents = await $.agent.list()
@@ -333,64 +398,12 @@ async function poll($: EngineInterface, withUsage: boolean) {
   for (const [m, u] of Object.entries(mainUse)) merge(m, u)
   for (const list of agentUse.values()) for (const { model, u } of list) merge(model, u)
   const usage = withUsage ? await $.session.usage() : undefined
-  const t0 = Date.now()
-  let codexUsage: Run['codexUsage'], museUsage: Run['museUsage'], antigravityUsage: Run['antigravityUsage'], useChecked = false
-  if (t0 - lastUse >= 30000) {
-    lastUse = t0
-    useChecked = true
-    try {
-      const home = (await $.env.get('HOME')) || '/tmp'
-      const now = new Date(t0), codexRoot = `${home}/.codex/sessions`
-      const find = (v: any): any => v && typeof v === 'object' ? ('rate_limits' in v ? v.rate_limits : Object.values(v).map(find).find(x => x !== undefined)) : undefined
-      // newest session first; a failed run writes no rate_limits, so keep going back (at most 20 files over 8 days)
-      let read = 0
-      for (let days = 0; days <= 7 && !codexUsage && read < 20; days++) {
-        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days)
-        const dir = `${codexRoot}/${day.getFullYear()}/${String(day.getMonth() + 1).padStart(2, '0')}/${String(day.getDate()).padStart(2, '0')}`
-        const files = (await $.fs.list(dir).catch(() => [])).filter(e => e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')).sort((a, b) => b.name.localeCompare(a.name))
-        for (const f of files) {
-          // past-day files no longer change: skip ones already known to have no rate_limits
-          if (codexUsage || read >= 20 || codexNoLimits.has(`${dir}/${f.name}`)) { if (codexUsage || read >= 20) break; continue }
-          read++
-          const lines = (await $.fs.read(`${dir}/${f.name}`)).split(/\r?\n/)
-          if (days > 0 && !lines.some(l => l.includes('"rate_limits"'))) codexNoLimits.add(`${dir}/${f.name}`)
-          for (let i = lines.length - 1; i >= 0; i--) {
-            if (!lines[i]!.includes('"rate_limits"')) continue
-            let parsed: any
-            try { parsed = JSON.parse(lines[i]!) } catch { continue }
-            const limits = find(parsed)
-            // windows vary by plan: plus = 5h + week, free = one 30-day window; label each by its length
-            const windows = [limits?.primary, limits?.secondary].filter((w: any) => w && w.used_percent != null).map((w: any) => ({ label: w.window_minutes === 300 ? '5h' : w.window_minutes === 10080 ? 'week' : w.window_minutes >= 1440 ? `${Math.round(w.window_minutes / 1440)}d` : `${Math.round(w.window_minutes / 60)}h`, pct: Number(w.used_percent), ...(w.resets_at != null ? { resetsAt: Number(w.resets_at) * 1000 } : {}) }))
-            if (!windows.length) continue
-            codexUsage = { windows, ...(limits.plan_type ? { plan: String(limits.plan_type) } : {}), ...(limits.credits?.balance != null ? { credits: String(limits.credits.balance) } : {}), at: parsed.timestamp ? Date.parse(parsed.timestamp) : t0 }
-            break
-          }
-        }
-      }
-    } catch { codexUsage = undefined }
-    try {
-      // Muse subscription allowance: `muse usage --json` (one network call, ~1.5 s, no model turn)
-      const home = (await $.env.get('HOME')) || '/tmp'
-      const out = await $.process.run([(await $.env.get('HIVE_MUSE_BIN')) || `${home}/.local/bin/muse`, 'usage', '--json'])
-      const a = out.exitCode === 0 ? JSON.parse(out.stdout).allowance : undefined
-      const windows = a ? [['window', a.window], ['week', a.weekly]].filter(([, w]: any) => w?.usedPercent != null).map(([label, w]: any) => ({ label, pct: Number(w.usedPercent), ...(w.resetsAtMs ? { resetsAt: Number(w.resetsAtMs) } : {}) })) : []
-      if (windows.length) museUsage = { windows, ...(a.tier ? { plan: String(a.tier) } : {}), at: Number(a.asOfMs) || t0 }
-    } catch { museUsage = undefined }
-    try {
-      // Antigravity quota: `agy usage` (~2 s, no model turn); /dev/null because each call would leave a log file
-      const home = (await $.env.get('HOME')) || '/tmp'
-      const out = await $.process.run([(await $.env.get('HIVE_ANTIGRAVITY_BIN')) || `${home}/.local/bin/agy`, '--log-file', '/dev/null', 'usage', '--json'])
-      const groups: any[] = out.exitCode === 0 ? JSON.parse(out.stdout).command?.data?.groups ?? [] : []
-      const windows = groups.flatMap(g => (g.buckets || []).filter((b: any) => b.remaining_fraction != null).map((b: any) => ({ label: b.window === 'weekly' ? 'week' : String(b.window), group: String(g.name), pct: Math.round((1 - b.remaining_fraction) * 100), ...(b.reset_time ? { resetsAt: Date.parse(b.reset_time) } : {}) })))
-      if (windows.length) antigravityUsage = { windows, at: t0 }
-    } catch { antigravityUsage = undefined }
-  }
+  if (Date.now() - lastUse >= 30000) await readLimits($)
   const blender = await blenders($)
   await update($, run, r => {
     const keep = r.subs.filter(s => !subs.some(n => n.id === s.id)).map(s => (s.endedAt ? s : { ...s, endedAt: Date.now(), status: 'completed' }))
     return {
       ...r, subs: [...keep, ...subs].slice(-8), byModel, blender, at: Date.now(),
-      ...(useChecked ? { codexUsage, museUsage, antigravityUsage } : {}),
       ...(usage ? { limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })), costUsd: usage.cost?.usd } : {}),
     }
   })
@@ -448,6 +461,7 @@ export const register: Register = on => {
         step,
       } },
     })
+    void readLimits($) // ready before the first prompt
     let n = 0
     $.clock.every(1000, async () => {
       const r = await read($, run)
@@ -497,8 +511,7 @@ export const register: Register = on => {
     })
     await $.ui.open({ id: PANE, title: TITLE })
     const r = await read($, run)
-    const lim = r.limits0.map(l => `${limName(l.kind)} ${l.pct}%`).join(', ')
-    return { result: `Plan set: ${steps.length} steps. Claude limits before this task: ${lim || 'no reading yet'}. Delegated steps update themselves; mark your own with mcp__hive__step. Tell the user these limits now.` }
+    return { result: `Plan set: ${steps.length} steps. Delegated steps update themselves; mark your own with mcp__hive__step. Tell the user these limits in one line now, and if a step's owner is FULL, set the plan again with another owner:\n${limitsText(r)}` }
   })
   on('tool.run', { tool: 'mcp__hive__step' }, async ($, e) => {
     const a = e as any
@@ -506,9 +519,22 @@ export const register: Register = on => {
     const r = await read($, run)
     return { result: r.endedAt ? `All steps finished. Give the user this report:\n${reportText(r)}` : 'ok' }
   })
-  on('tool.run', { tool: 'mcp__hive__codex' }, ($, e) => runCodex($, e))
-  on('tool.run', { tool: 'mcp__hive__muse' }, ($, e) => runMuse($, e))
-  on('tool.run', { tool: 'mcp__hive__antigravity' }, ($, e) => runAntigravity($, e))
+  on('tool.run', { tool: 'mcp__hive__codex' }, ($, e) => report($, runCodex($, e)))
+  on('tool.run', { tool: 'mcp__hive__muse' }, ($, e) => report($, runMuse($, e)))
+  on('tool.run', { tool: 'mcp__hive__antigravity' }, ($, e) => report($, runAntigravity($, e)))
+
+  // The main model sees the live limits beside every prompt, before it plans anything.
+  on('prompt.submit', async ($, e, next) => {
+    const age = Date.now() - lastUse
+    // up to 2 minutes old: answer at once and refresh behind; older: wait, at most 4 s
+    if (age > 120000) await Promise.race([readLimits($), $.clock.sleep(4000)])
+    else if (age > 30000) void readLimits($)
+    const usage = await $.session.usage()
+    // the wait ran out: say "no reading" rather than show old numbers as live
+    const old = Date.now() - lastUse > 120000 ? { codexUsage: undefined, museUsage: undefined, antigravityUsage: undefined } : {}
+    const r = { ...(await read($, run)), ...old, limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })) }
+    return next({ ...e, context: [...(e.context ?? []), `Hive live limits at ${hhmm(Date.now())}. If this work will be delegated, choose owners from this before planning, and never plan a step for a FULL model. Otherwise ignore it.\n${limitsText(r)}`] })
+  })
 
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)

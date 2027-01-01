@@ -1,6 +1,6 @@
 {
   "name": "hive",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Opus plans, Sonnet and Haiku run commands, Codex, Muse Code and Antigravity write and review code. A live pane shows progress and usage limits.",
   "license": "MIT",
   "types": "./types/index.d.ts"

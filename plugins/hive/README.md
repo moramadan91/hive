@@ -12,6 +12,7 @@ The **Hive** pane shows the plan, which model works on what right now, Codex's f
 
 **Blender progress:** run `/hive-blender` once. It adds one file, `hive_progress.py`, to Blender's user startup scripts, and the pane then shows every render (samples, frames, time left), bake and export, whoever started it. Blender reports nothing during a scripted bake, so its percentage is an estimate from the last run. `/hive-blender off` removes the file. Runs with `--factory-startup` show only the script name, time and CPU.
 
+**Live limits:** with every message, Claude gets one short line per model (free, nearly out, or full and until when), so it never plans work for a model that has run out. Works whether or not the pane is open.
 
 When Claude's 5-hour or weekly limit reaches 95%, Hive writes a HANDOFF.md handoff in the project root (goal, done, numbered next steps, decisions, verify commands, open questions) so Codex or Muse can continue. Set `HIVE_HANDOFF_PCT` to change the threshold. Works whether or not the pane is open.
 
