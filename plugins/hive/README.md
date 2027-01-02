@@ -23,7 +23,7 @@ Type `/hive` in any chat, then say what you want built.
 ## Needs
 - `codex` CLI logged in with ChatGPT, on PATH. No API keys.
 - Optional: `agy` CLI, signed in once with `agy login`.
-- Optional: any Anthropic-compatible local server (default `http://127.0.0.1:8080`, override with `HIVE_QWEN_URL`) whose `/v1/models` lists a Qwen model with `context_length`.
+- Optional: any Anthropic-compatible local server (default `http://127.0.0.1:8080`, override with `HIVE_QWEN_URL`) whose `/v1/models` lists a Qwen model with `context_length`. When `~/lamq/serve.sh` exists and `HIVE_QWEN_URL` is not set, Hive starts it with the first ticket and stops it when the plan ends, after 5 idle minutes, or when Blender opens. Qwen is paused while Blender is running, because both need a lot of memory.
 - Optional env (in `~/.claude/settings.json` under `env`): `HIVE_CODEX_MODEL`, `HIVE_CODEX_PROVIDER` (for example `openai` when your Codex config points at another provider), `HIVE_CODEX_EFFORT` (default `medium`).
 - Haiku and Sonnet agents run with `effort: medium`.
 - Optional: `uv tool install "graphifyy[mcp]"`. When a project has `graphify-out/`, the agents ask the graph before reading files.

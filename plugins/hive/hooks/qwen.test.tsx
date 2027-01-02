@@ -22,6 +22,7 @@ test('qwen server answering /v1/models reports available with 64k context', asyn
 test('mcp__hive__qwen write run unsets oauth token, escapes Next.js path, tracks only succeeded edits', async ($, on) => {
   mock.env(on, { HOME: '/home/x' })
   on('clock.sleep', () => new Promise(() => {}))
+  on('fs.exists', () => ({ value: false }) as any)
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', (_, e) => {
@@ -56,6 +57,7 @@ test('mcp__hive__qwen write run unsets oauth token, escapes Next.js path, tracks
 test('mcp__hive__qwen returns not running and never spawns when server is off', async ($, on) => {
   mock.env(on, { HOME: '/home/x' })
   on('clock.sleep', () => new Promise(() => {}))
+  on('fs.exists', () => ({ value: false }) as any)
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }) as any)
   on('process.run', (_, e) => {
     if (e.argv[0] === 'curl') throw new Error('connection refused')
@@ -70,4 +72,42 @@ test('mcp__hive__qwen returns not running and never spawns when server is off', 
   const out = await $.tool.run({ tool: 'mcp__hive__qwen', task: 'fix page', cwd: '/proj', files: ['a.ts'] } as any)
   expect(out.result).toContain('not running')
   expect(spawned).toBe(false)
+})
+
+test('Qwen is paused while Blender runs, and nothing starts', async ($, on) => {
+  mock.env(on, { HOME: '/home/x' })
+  on('clock.sleep', () => new Promise(() => {}))
+  on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }) as any)
+  on('process.run', (_, e) => ({ value: e.argv[0] === 'curl' ? okModels : e.argv[0] === 'pgrep' ? { ...emptyRun, stdout: '4242\n' } : emptyRun }))
+  let spawned = false
+  on('process.spawn', async function* (_, e) {
+    if (e.argv[0] === 'env') spawned = true
+    yield { stream: 'stdout', text: '\n' } as const
+    return { value: { code: 0, signal: null } }
+  } as any)
+  const out = await $.tool.run({ tool: 'mcp__hive__qwen', task: 'fix page', cwd: '/proj', files: ['a.ts'] } as any)
+  expect(out.result).toContain('Qwen is paused')
+  expect(out.result).toMatch(/Qwen \(local\): PAUSED.*server is still on/)
+  expect(spawned).toBe(false)
+})
+
+test('a sleeping server is started by the first ticket', async ($, on) => {
+  mock.env(on, { HOME: '/home/x' })
+  on('clock.sleep', () => ({ value: undefined }) as any)
+  on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [] } }) as any)
+  on('ui.open', () => ({ value: undefined }) as any)
+  on('fs.exists', () => ({ value: true }) as any)
+  let up = false
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'curl') { if (!up) throw new Error('connection refused'); return { value: okModels } }
+    if (e.argv.includes('/home/x/lamq/serve.sh')) up = true
+    return { value: emptyRun }
+  })
+  on('process.spawn', async function* (_, e) {
+    yield { stream: 'stdout', text: (e.argv[0] === 'env' ? JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'done', usage: {} }) : '') + '\n' } as const
+    return { value: { code: 0, signal: null } }
+  } as any)
+  const out = await $.tool.run({ tool: 'mcp__hive__qwen', task: 'fix page', cwd: '/proj', files: ['a.ts'] } as any)
+  expect(up).toBe(true)
+  expect(out.result).toContain('Qwen finished.')
 })

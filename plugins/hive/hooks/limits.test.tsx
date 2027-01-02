@@ -14,6 +14,7 @@ test('every prompt carries the live limits, and a full worker reads FULL', async
   on('process.run', (_, e) => {
     if (e.argv[0]!.endsWith('/agy')) throw new Error('not installed')
     if (e.argv[0] === 'curl') throw new Error('server off')
+    if (e.argv[0] === 'pgrep') throw new Error('no Blender')
     return { value: { exitCode: 0, stdout: JSON.stringify({ allowance: { window: { usedPercent: 0 }, weekly: { usedPercent: 93 } } }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   let seen: readonly string[] = []

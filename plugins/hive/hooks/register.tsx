@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import { BLENDER_PY } from './blender'
+import { QWEN_SERVER_SH } from './qwen-server'
 import type { Blender, BlenderJob, Ext, Owner, PlanStep, Run, StepStatus, Sub, Use } from '../types'
 
 const PANE = 'hive'
@@ -50,6 +51,7 @@ async function setStep($: EngineInterface, i: number | undefined, status: StepSt
   if (r.steps.length && !r.endedAt && r.steps.every(fin)) {
     await poll($, true)
     await update($, run, x => ({ ...x, endedAt: Date.now(), limits1: x.limits, cost1: x.costUsd }))
+    if (r.ext.some(x => x.who === 'qwen')) await stopQwen($)
   }
 }
 
@@ -286,12 +288,34 @@ async function runAntigravity($: EngineInterface, a: any) {
 const qwenUrl = async ($: EngineInterface) => ((await $.env.get('HIVE_QWEN_URL')) || 'http://127.0.0.1:8080').replace(/\/+$/, '')
 const escGitignore = (p: string) => p.replace(/[\\[\]*?!]/g, '\\$&')
 
+// Blender and the local model do not fit in memory together
+const blenderRunning = async ($: EngineInterface) => !!(await $.process.run(['pgrep', '-ix', 'blender'])).stdout.trim()
+
 async function qwenLimits($: EngineInterface): Promise<Run['qwenUsage']> {
   const url = await qwenUrl($)
   const out = await $.process.run(['curl', '-sf', '-m', '2', `${url}/v1/models`], { timeoutMs: 4000 })
   if (out.exitCode !== 0) return undefined
   const m = JSON.parse(out.stdout)?.data?.find((x: any) => /qwen/i.test(x?.id) && Number(x?.context_length) > 0)
   return m ? { context: Number(m.context_length), at: Date.now() } : undefined
+}
+
+const qwenDir = async ($: EngineInterface) => `${(await $.env.get('HOME')) || '/tmp'}/.claude/hive/qwen`
+// the script Hive may start: none when the user points at a server of their own
+async function qwenServe($: EngineInterface) {
+  if (await $.env.get('HIVE_QWEN_URL')) return undefined
+  const file = `${(await $.env.get('HOME')) || '/tmp'}/lamq/serve.sh`
+  return (await $.fs.exists(file)) ? file : undefined
+}
+// its own watcher ends it: when asked here, 5 minutes after the last job, or when Blender opens
+const stopQwen = async ($: EngineInterface) => { await $.process.run(['touch', `${await qwenDir($)}/stop`]).catch(() => undefined) }
+async function startQwen($: EngineInterface, serve: string) {
+  const dir = await qwenDir($)
+  await $.process.run(['sh', '-c', 'nohup sh -c "$0" hive-qwen-server "$@" >/dev/null 2>&1 </dev/null &', QWEN_SERVER_SH, dir, serve, '300'])
+  // the wait runs in a shell: $.clock.sleep counts against this hook's 10 seconds, a process does not
+  await $.process.run(['sh', '-c', 'sleep 3; i=0; while [ $i -lt 90 ] && [ -e "$0/pid" ]; do curl -sf -m 2 "$1/v1/models" >/dev/null && exit 0; sleep 2; i=$((i+1)); done; exit 1', dir, await qwenUrl($)], { timeoutMs: 400000 }).catch(() => undefined)
+  const q = await qwenLimits($).catch(() => undefined)
+  if (q) return q
+  await stopQwen($)
 }
 
 async function runQwen($: EngineInterface, a: any) {
@@ -301,11 +325,14 @@ async function runQwen($: EngineInterface, a: any) {
   if (qwenBusy) return { result: 'Qwen is busy: it runs one job at a time. Wait for it or use another worker.' }
   qwenBusy = true
   try {
+    if (await blenderRunning($)) return { result: 'Qwen is paused: Blender is running and both do not fit in memory. Nothing was started. Use another worker.' }
     const url = await qwenUrl($)
-    const q = await qwenLimits($).catch(() => undefined)
-    if (!q) return { result: `Qwen server is not running. Start it in the background with ~/lamq/serve.sh, wait until ${url}/v1/models answers, then try again. Or use another worker.` }
+    const serve = await qwenServe($)
+    const q = (await qwenLimits($).catch(() => undefined)) ?? (serve ? await startQwen($, serve) : undefined)
+    if (!q) return { result: serve ? `Qwen server did not start; see ${await qwenDir($)}/log. Use another worker.` : `Qwen server is not running at ${url}. Use another worker.` }
     const files: string[] = readonly ? [] : a.files.map((f: string) => (f.startsWith('/') ? f : `${cwd.replace(/\/$/, '')}/${f}`))
     const home = (await $.env.get('HOME')) || '/tmp', lockDir = `${home}/.claude/hive/locks`
+    if (serve) await $.process.run(['touch', `${await qwenDir($)}/use`]).catch(() => undefined) // idle time counts from the last job
     const settings = {
       permissions: { allow: readonly ? [] : files.flatMap(f => [`Edit(/${escGitignore(f)})`, `Edit(/${escGitignore(f)}/**)`]) },
       sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(readonly ? { filesystem: { denyWrite: ['/' + cwd] } } : {}) },
@@ -477,8 +504,8 @@ async function antigravityLimits($: EngineInterface): Promise<Run['antigravityUs
 }
 const readLimits = ($: EngineInterface) => reading ??= (async () => {
   const none = () => undefined // missing CLI, signed out or offline: "no reading", never an old number
-  const [codexUsage, museUsage, antigravityUsage, qwenUsage] = await Promise.all([codexLimits($).catch(none), museLimits($).catch(none), antigravityLimits($).catch(none), qwenLimits($).catch(none)])
-  await update($, run, r => ({ ...r, codexUsage, museUsage, antigravityUsage, qwenUsage }))
+  const [codexUsage, museUsage, antigravityUsage, qwenUsage, blenderOn, qwenStart] = await Promise.all([codexLimits($).catch(none), museLimits($).catch(none), antigravityLimits($).catch(none), qwenLimits($).catch(none), blenderRunning($).catch(() => false), qwenServe($).then(Boolean).catch(() => false)])
+  await update($, run, r => ({ ...r, codexUsage, museUsage, antigravityUsage, qwenUsage, blenderOn, qwenStart }))
 })().finally(() => { lastUse = Date.now(); reading = undefined })
 
 // One line per model for the main model: who is free, who is nearly out, who is full and until when.
@@ -496,7 +523,8 @@ function limitsText(r: Run) {
     row('Muse', r.museUsage?.windows),
     // each model group has its own quota: one full group does not stop the others
     ...(r.antigravityUsage ? [...new Set(r.antigravityUsage.windows.map(w => w.group))].map(g => row(`Antigravity, ${g}`, r.antigravityUsage!.windows.filter(w => w.group === g))) : [row('Antigravity', undefined)]),
-    !r.qwenUsage ? 'Qwen (local): OFF, server not running'
+    r.blenderOn ? `Qwen (local): PAUSED, Blender is running, do not use${r.qwenUsage ? '; its server is still on, stop it to free memory' : ''}`
+      : !r.qwenUsage ? (r.qwenStart ? 'Qwen (local): available (server asleep, starts by itself with the first ticket; no quota, one job at a time)' : 'Qwen (local): OFF, server not running')
       : qwenBusy ? 'Qwen (local): BUSY, one job at a time'
         : `Qwen (local): available (no quota, one job at a time, ${Math.round(r.qwenUsage.context / 1024)}k context)`,
   ].join('\n')
@@ -592,7 +620,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'qwen',
-      description: 'Hive: have Qwen (a local model on this Mac: free, private, no quota) write or fix code (mode "write", default) or review read-only (mode "review"). Best for small, exact tickets on one or two files. One job at a time, small context window, commands sandboxed without network. Needs its local server running. Blocks until it ends and returns its report, files changed and tokens.',
+      description: 'Hive: have Qwen (a local model on this Mac: free, private, no quota) write or fix code (mode "write", default) or review read-only (mode "review"). Best for small, exact tickets on one or two files. One job at a time, small context window, commands sandboxed without network. Hive starts its local server when needed and stops it after the task. Blocks until it ends and returns its report, files changed and tokens.',
       inputSchema: { type: 'object', required: ['task', 'cwd'], properties: {
         task: { type: 'string', description: 'The full ticket or what to review.' },
         cwd: { type: 'string', description: 'Absolute project path.' },
@@ -868,7 +896,7 @@ export const register: Register = on => {
               <Box flexDirection="column">
                 <Text bold>Qwen</Text>
                 {qx && meter('ctx', Math.round((qx.ctx! / r.qwenUsage.context) * 100), w)}
-                <Text dimColor mono>{'       '}local, no quota · {Math.round(r.qwenUsage.context / 1024)}k context · {qwenBusy ? 'working' : 'ready'}</Text>
+                <Text dimColor mono>{'       '}local, no quota · {Math.round(r.qwenUsage.context / 1024)}k context · {r.blenderOn ? 'paused, Blender is running' : qwenBusy ? 'working' : 'ready'}</Text>
               </Box>
             )
           })()}

@@ -23,6 +23,8 @@ export type Run = {
   museUsage?: { windows: { label: string; pct: number; resetsAt?: number }[]; plan?: string; at: number }
   antigravityUsage?: { windows: { label: string; group: string; pct: number; resetsAt?: number }[]; at: number }
   qwenUsage?: { context: number; at: number }
+  qwenStart?: boolean // the server is off but Hive can start it
+  blenderOn?: boolean // Qwen stays off while any Blender is open
   blender?: Blender[]
   // this task: limits and per-model tokens when the plan was set, limits when its last step ended
   endedAt?: number; limits0: Limit[]; limits1?: Limit[]; base: Record<string, Use>; cost0?: number; cost1?: number
