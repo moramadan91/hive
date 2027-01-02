@@ -13,11 +13,12 @@ test('every prompt carries the live limits, and a full worker reads FULL', async
   } as any)
   on('process.run', (_, e) => {
     if (e.argv[0]!.endsWith('/agy')) throw new Error('not installed')
+    if (e.argv[0] === 'curl') throw new Error('server off')
     return { value: { exitCode: 0, stdout: JSON.stringify({ allowance: { window: { usedPercent: 0 }, weekly: { usedPercent: 93 } } }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   let seen: readonly string[] = []
   on('prompt.submit', (_, e) => { seen = e.context ?? []; return { text: e.text, context: e.context } })
   await $.prompt.submit({ text: 'build it' } as any)
   const text = seen.join('\n')
-  for (const line of [/Claude .*: available \(5-hour 70% left\)/, /Codex: FULL, do not use \(30d 0% left, resets /, /Muse: NEARLY OUT.*week 7% left/, /Antigravity: no reading/]) expect(text).toMatch(line)
+  for (const line of [/Claude .*: available \(5-hour 70% left\)/, /Codex: FULL, do not use \(30d 0% left, resets /, /Muse: NEARLY OUT.*week 7% left/, /Antigravity: no reading/, /Qwen \(local\): OFF/]) expect(text).toMatch(line)
 })

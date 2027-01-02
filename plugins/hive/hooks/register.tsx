@@ -11,7 +11,7 @@ const fresh: Run = { on: false, title: '', startedAt: 0, steps: [], ext: [], sub
 const run = atom({ plugin: 'hive', key: 'run' } as const, fresh, { shape: 'run-2' })
 const tick = atom({ plugin: 'hive', key: 'tick' } as const, 0)
 
-const EXTERNAL = ['codex', 'muse', 'antigravity'] as const
+const EXTERNAL = ['codex', 'muse', 'antigravity', 'qwen'] as const
 const OWNERS: Owner[] = ['opus', 'sonnet', 'haiku', ...EXTERNAL]
 const mainUse: Record<string, Use> = {} // main thread, per model
 const agentUse = new Map<string, { model: string; u: Use }[]>() // subagent id -> its usage, kept after it ends
@@ -20,9 +20,10 @@ const locks = new Set<string>()
 const handedOff = new Set<string>()
 let lastUse = 0 // when the workers' limits were last read
 let reading: Promise<void> | undefined // one read at a time; callers share it
+let qwenBusy = false // not read from the pane state: a run cut off by a reload would look busy forever
 const blenderSeen = new Map<number, number>() // Blender pid -> last time ps showed it
 
-const fam = (m = '') => (/muse/i.test(m) ? 'Muse' : /opus/i.test(m) ? 'Opus' : /sonnet/i.test(m) ? 'Sonnet' : /haiku/i.test(m) ? 'Haiku' : /gpt|codex|o\d/i.test(m) ? 'Codex' : m || '?')
+const fam = (m = '') => (/qwen/i.test(m) ? 'Qwen' : /muse/i.test(m) ? 'Muse' : /opus/i.test(m) ? 'Opus' : /sonnet/i.test(m) ? 'Sonnet' : /haiku/i.test(m) ? 'Haiku' : /gpt|codex|o\d/i.test(m) ? 'Codex' : m || '?')
 const ownerName = (o: Owner) => o[0]!.toUpperCase() + o.slice(1)
 const add = (a: Use, u: any) => ({ input: a.input + (u.input_tokens || 0), output: a.output + (u.output_tokens || 0), cacheRead: a.cacheRead + (u.cache_read_input_tokens || u.cached_input_tokens || u.cached || 0), cacheWrite: a.cacheWrite + (u.cache_creation_input_tokens || 0) })
 const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k` : String(n))
@@ -69,7 +70,7 @@ function reportText(r: Run) {
     `Hive task "${r.title}" ${r.endedAt ? 'finished' : 'so far'} in ${took}.`,
     ...t.limits.map(l => `Claude ${l.name} limit: ${l.from ?? '?'}% -> ${l.to}% (${l.delta !== undefined ? `${l.delta >= 0 ? '+' : ''}${l.delta}%` : 'no reading before'})${l.resetsAt ? `, resets ${hhmm(l.resetsAt)}` : ''}`),
     ...t.used.map(([m, u]) => `${m}: ${k(u.input + u.cacheWrite)} in, ${k(u.cacheRead)} cached, ${k(u.output)} out`),
-    ...t.ext.map(([m, x]) => `${m}: ${k(x.i)} in, ${k(x.o)} out (its own plan)`),
+    ...t.ext.map(([m, x]) => `${m}: ${k(x.i)} in, ${k(x.o)} out (${m === 'Qwen' ? 'local, free' : 'its own plan'})`),
     ...(t.cost !== undefined ? [`Claude cost this task ~$${t.cost.toFixed(2)} (estimate)`] : []),
   ].join('\n')
 }
@@ -282,6 +283,131 @@ async function runAntigravity($: EngineInterface, a: any) {
   ].join('\n') }
 }
 
+const qwenUrl = async ($: EngineInterface) => ((await $.env.get('HIVE_QWEN_URL')) || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const escGitignore = (p: string) => p.replace(/[\\[\]*?!]/g, '\\$&')
+
+async function qwenLimits($: EngineInterface): Promise<Run['qwenUsage']> {
+  const url = await qwenUrl($)
+  const out = await $.process.run(['curl', '-sf', '-m', '2', `${url}/v1/models`], { timeoutMs: 4000 })
+  if (out.exitCode !== 0) return undefined
+  const m = JSON.parse(out.stdout)?.data?.find((x: any) => /qwen/i.test(x?.id) && Number(x?.context_length) > 0)
+  return m ? { context: Number(m.context_length), at: Date.now() } : undefined
+}
+
+async function runQwen($: EngineInterface, a: any) {
+  const cwd = String(a.cwd || ''), readonly = a.mode === 'review'
+  if (!cwd.startsWith('/')) return { result: 'cwd must be the absolute project path.' }
+  if (!readonly && !Array.isArray(a.files)) return { result: 'files must be provided in write mode.' }
+  if (qwenBusy) return { result: 'Qwen is busy: it runs one job at a time. Wait for it or use another worker.' }
+  qwenBusy = true
+  try {
+    const url = await qwenUrl($)
+    const q = await qwenLimits($).catch(() => undefined)
+    if (!q) return { result: `Qwen server is not running. Start it in the background with ~/lamq/serve.sh, wait until ${url}/v1/models answers, then try again. Or use another worker.` }
+    const files: string[] = readonly ? [] : a.files.map((f: string) => (f.startsWith('/') ? f : `${cwd.replace(/\/$/, '')}/${f}`))
+    const home = (await $.env.get('HOME')) || '/tmp', lockDir = `${home}/.claude/hive/locks`
+    const settings = {
+      permissions: { allow: readonly ? [] : files.flatMap(f => [`Edit(/${escGitignore(f)})`, `Edit(/${escGitignore(f)}/**)`]) },
+      sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(readonly ? { filesystem: { denyWrite: ['/' + cwd] } } : {}) },
+    }
+    const rules = readonly
+      ? 'Read only: do not edit files. Give the review as your final answer.'
+      : `You may edit only these files: ${a.files.join(', ')}. Commands run in a sandbox without network. Do not work around a denied action; report it. End with a short report of what you changed.`
+    // the real login tokens are unset so they are never sent to the local server
+    const argv = ['env', '-u', 'CLAUDECODE', '-u', 'CLAUDE_CODE_OAUTH_TOKEN', '-u', 'ANTHROPIC_AUTH_TOKEN',
+      `ANTHROPIC_BASE_URL=${url}`, 'ANTHROPIC_API_KEY=local', 'ANTHROPIC_MODEL=qwen-local', 'ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen-local',
+      'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1', `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${q.context}`,
+      'claude', '--bare', '-p', `${String(a.task)}\n\n${rules}`,
+      '--tools', readonly ? 'Read,Bash' : 'Read,Edit,Write,Bash',
+      '--permission-mode', 'dontAsk', '--settings', JSON.stringify(settings),
+      '--output-format', 'stream-json', '--verbose', '--max-turns', '60', '--no-session-persistence']
+    const held = new Map<string, string>(), changed = new Set<string>(), pending = new Map<string, string>()
+    let id: string, buf = '', err = '', last = '', failure = 'no result', ctx = 0, denied: string[] = [], outside: string[] = [], code: number | null = null
+    const mark = `${lockDir}/qwen-start-${Date.now()}` // files newer than this were written during the run
+    try {
+      if (files.length) await $.process.run(['mkdir', '-p', lockDir])
+      for (const f of files) {
+        const l = `${lockDir}/${f.replace(/[^a-zA-Z0-9]+/g, '_').slice(-120)}`
+        if (locks.has(f) || (await $.process.run(['mkdir', l])).exitCode !== 0) return { result: `LOCKED: ${f} is being written by another worker. Wait for it or pick other files.` }
+        locks.add(f); held.set(f, l)
+      }
+      if (!readonly) await $.process.run(['touch', mark])
+      id = await startExt($, 'qwen', { ...a, files })
+      try {
+        const p = $.process.spawn({ argv, cwd, input: '' })
+        while (true) {
+          const n = await p.next()
+          if (n.done) buf += '\n'
+          else if (n.value.stream === 'stderr') { err = (err + n.value.text).slice(-3000); continue }
+          else buf += n.value.text
+          const lines = buf.split('\n'); buf = lines.pop() || ''
+          for (const line of lines) {
+            let ev: any; try { ev = JSON.parse(line) } catch { continue }
+            if (ev?.type === 'system' && ev?.subtype === 'thinking_tokens') continue
+            if (ev?.type === 'assistant') {
+              const u = ev.message?.usage
+              // this server's input_tokens already include the cached ones
+              if (u) ctx = Math.max(ctx, u.input_tokens || 0)
+              let now = '', cmdsAdd = 0
+              for (const item of ev.message?.content || []) {
+                if (item?.type === 'text' && item.text) now = short(String(item.text), 50)
+                else if (item?.type === 'tool_use') {
+                  if (item.name === 'Bash') { now = `running ${short(String(item.input?.command ?? ''), 40)}`; cmdsAdd++ }
+                  else if (item.name === 'Edit' || item.name === 'Write') {
+                    const fp = String(item.input?.file_path ?? '')
+                    now = `editing ${base(fp)}`
+                    if (item.id && fp) pending.set(item.id, fp)
+                  } else if (item.name === 'Read') now = `reading ${base(String(item.input?.file_path ?? ''))}`
+                }
+              }
+              await patchExt($, id, x => ({ ...(now ? { now } : {}), ...(cmdsAdd ? { cmds: x.cmds + cmdsAdd } : {}), ...(ctx ? { ctx } : {}) }))
+            } else if (ev?.type === 'user' && Array.isArray(ev.message?.content)) {
+              let added = false
+              for (const item of ev.message.content) {
+                if (item?.type === 'tool_result' && !item.is_error && pending.has(item.tool_use_id)) {
+                  changed.add(pending.get(item.tool_use_id)!); pending.delete(item.tool_use_id); added = true
+                }
+              }
+              if (added) await patchExt($, id, () => ({ files: [...changed] }))
+            } else if (ev?.type === 'result') {
+              last = String(ev.result || '')
+              failure = ev.is_error || ev.subtype !== 'success' ? String(ev.result || ev.subtype) : ''
+              const u = ev.usage || {}
+              await patchExt($, id, () => ({ tokensIn: u.input_tokens || 0, tokensOut: u.output_tokens || 0, model: 'qwen', ...(ctx ? { ctx } : {}) }))
+              if (Array.isArray(ev.permission_denials)) denied = ev.permission_denials.map((d: any) => short(`${d.tool_name} ${d.tool_input?.file_path || d.tool_input?.command || ''}`, 100))
+            }
+          }
+          if (n.done) { code = n.value.code; break }
+        }
+      } catch (e: any) { err += `\n${e?.message || e}` }
+      if (!readonly) {
+        // it also writes files through shell commands, which no Edit event shows
+        const found = await $.process.run(['find', cwd, '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', '.claude', ')', '-prune', '-o', '-type', 'f', '-newer', mark, '-print'], { timeoutMs: 15000 }).catch(() => undefined)
+        for (const f of (found?.stdout ?? '').split('\n').filter(Boolean)) files.some(t => f === t || f.startsWith(`${t.replace(/\/$/, '')}/`)) ? changed.add(f) : outside.push(f)
+        await patchExt($, id, () => ({ files: [...changed] }))
+      }
+    } finally {
+      for (const [f, l] of held) { locks.delete(f); await $.process.run(['rmdir', l]) }
+      if (!readonly) await $.process.run(['rm', '-f', mark])
+    }
+    const ok = code === 0 && !failure
+    await patchExt($, id, () => ({ endedAt: Date.now(), ok, now: ok ? 'finished' : `failed (${short(failure || `exit ${code}`, 40)})` }))
+    await setStep($, a.step, ok ? 'done' : 'failed')
+    const x = (await read($, run)).ext.find(e => e.id === id)
+    return { result: [
+      ok ? 'Qwen finished.' : `Qwen FAILED (exit ${code})${failure ? `: ${failure}` : ''}. stderr tail:\n${err.slice(-1200)}`,
+      `Files changed: ${[...changed].join(', ') || 'none reported'}`,
+      `Tokens: ${x?.tokensIn ?? 0} in / ${x?.tokensOut ?? 0} out`,
+      `Context peak: ${ctx} of ${q.context} tokens (${Math.round((ctx / q.context) * 100)}%)`,
+      ...(outside.length ? [`NOT in the ticket but modified during the run (by Qwen or another worker): ${outside.slice(0, 20).join(', ')}${outside.length > 20 ? ` and ${outside.length - 20} more` : ''}`] : []),
+      ...(denied.length ? [`Denied: ${denied.join(', ')}`] : []),
+      'Report:', last || '(no final message)',
+    ].join('\n') }
+  } finally {
+    qwenBusy = false
+  }
+}
+
 // "MM:SS", "HH:MM:SS" or "D-HH:MM:SS" from ps, in ms
 const etimeMs = (t: string) => { const [d, c] = t.includes('-') ? t.split('-') : ['0', t]; return (Number(d) * 86400 + c!.split(':').reduce((n, x) => n * 60 + Number(x), 0)) * 1000 }
 // Every Blender on this machine, whoever started it; the ones that ended stay 5 minutes.
@@ -351,8 +477,8 @@ async function antigravityLimits($: EngineInterface): Promise<Run['antigravityUs
 }
 const readLimits = ($: EngineInterface) => reading ??= (async () => {
   const none = () => undefined // missing CLI, signed out or offline: "no reading", never an old number
-  const [codexUsage, museUsage, antigravityUsage] = await Promise.all([codexLimits($).catch(none), museLimits($).catch(none), antigravityLimits($).catch(none)])
-  await update($, run, r => ({ ...r, codexUsage, museUsage, antigravityUsage }))
+  const [codexUsage, museUsage, antigravityUsage, qwenUsage] = await Promise.all([codexLimits($).catch(none), museLimits($).catch(none), antigravityLimits($).catch(none), qwenLimits($).catch(none)])
+  await update($, run, r => ({ ...r, codexUsage, museUsage, antigravityUsage, qwenUsage }))
 })().finally(() => { lastUse = Date.now(); reading = undefined })
 
 // One line per model for the main model: who is free, who is nearly out, who is full and until when.
@@ -370,6 +496,9 @@ function limitsText(r: Run) {
     row('Muse', r.museUsage?.windows),
     // each model group has its own quota: one full group does not stop the others
     ...(r.antigravityUsage ? [...new Set(r.antigravityUsage.windows.map(w => w.group))].map(g => row(`Antigravity, ${g}`, r.antigravityUsage!.windows.filter(w => w.group === g))) : [row('Antigravity', undefined)]),
+    !r.qwenUsage ? 'Qwen (local): OFF, server not running'
+      : qwenBusy ? 'Qwen (local): BUSY, one job at a time'
+        : `Qwen (local): available (no quota, one job at a time, ${Math.round(r.qwenUsage.context / 1024)}k context)`,
   ].join('\n')
 }
 // a worker's report, then what is left after it
@@ -416,7 +545,7 @@ export const register: Register = on => {
     const step = { type: 'integer', description: 'The plan step this run belongs to (1-based); the pane marks it running, then done or failed.' }
     await $.tool.register({
       name: 'plan',
-      description: 'Hive: set the plan shown in the live pane (replaces the current one). Each step has an owner: opus (decisions, review), sonnet (multi-step chores), haiku (commands, tests, reads), codex (writes code), muse and antigravity (write code in parallel with codex, or review).',
+      description: 'Hive: set the plan shown in the live pane (replaces the current one). Each step has an owner: opus (decisions, review), sonnet (multi-step chores), haiku (commands, tests, reads), codex (writes code), muse and antigravity (write code in parallel with codex, or review), qwen (small code tasks, local).',
       inputSchema: { type: 'object', required: ['title', 'steps'], properties: {
         title: { type: 'string' },
         steps: { type: 'array', items: { type: 'object', required: ['title', 'owner'], properties: { title: { type: 'string' }, owner: { type: 'string', enum: OWNERS } } } },
@@ -458,6 +587,17 @@ export const register: Register = on => {
         files: { type: 'array', items: { type: 'string' }, description: 'Files (or folders) Antigravity may write, relative to cwd. Required in write mode.' },
         mode: { type: 'string', enum: ['write', 'review'] },
         effort: { type: 'string', enum: ['low', 'medium', 'high'] },
+        step,
+      } },
+    })
+    await $.tool.register({
+      name: 'qwen',
+      description: 'Hive: have Qwen (a local model on this Mac: free, private, no quota) write or fix code (mode "write", default) or review read-only (mode "review"). Best for small, exact tickets on one or two files. One job at a time, small context window, commands sandboxed without network. Needs its local server running. Blocks until it ends and returns its report, files changed and tokens.',
+      inputSchema: { type: 'object', required: ['task', 'cwd'], properties: {
+        task: { type: 'string', description: 'The full ticket or what to review.' },
+        cwd: { type: 'string', description: 'Absolute project path.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files (or folders) Qwen may write, relative to cwd. Required in write mode.' },
+        mode: { type: 'string', enum: ['write', 'review'] },
         step,
       } },
     })
@@ -522,6 +662,7 @@ export const register: Register = on => {
   on('tool.run', { tool: 'mcp__hive__codex' }, ($, e) => report($, runCodex($, e)))
   on('tool.run', { tool: 'mcp__hive__muse' }, ($, e) => report($, runMuse($, e)))
   on('tool.run', { tool: 'mcp__hive__antigravity' }, ($, e) => report($, runAntigravity($, e)))
+  on('tool.run', { tool: 'mcp__hive__qwen' }, ($, e) => report($, runQwen($, e)))
 
   // The main model sees the live limits beside every prompt, before it plans anything.
   on('prompt.submit', async ($, e, next) => {
@@ -531,7 +672,7 @@ export const register: Register = on => {
     else if (age > 30000) void readLimits($)
     const usage = await $.session.usage()
     // the wait ran out: say "no reading" rather than show old numbers as live
-    const old = Date.now() - lastUse > 120000 ? { codexUsage: undefined, museUsage: undefined, antigravityUsage: undefined } : {}
+    const old = Date.now() - lastUse > 120000 ? { codexUsage: undefined, museUsage: undefined, antigravityUsage: undefined, qwenUsage: undefined } : {}
     const r = { ...(await read($, run)), ...old, limits: usage.rateLimits.map(l => ({ kind: l.kind, pct: l.percentUsed, resetsAt: l.resetsAt })) }
     return next({ ...e, context: [...(e.context ?? []), `Hive live limits at ${hhmm(Date.now())}. If this work will be delegated, choose owners from this before planning, and never plan a step for a FULL model. Otherwise ignore it.\n${limitsText(r)}`] })
   })
@@ -721,6 +862,16 @@ export const register: Register = on => {
               </Box>
             ))}
           </Box>}
+          {r.qwenUsage && (() => {
+            const qx = [...r.ext].reverse().find(x => x.who === 'qwen' && x.ctx)
+            return (
+              <Box flexDirection="column">
+                <Text bold>Qwen</Text>
+                {qx && meter('ctx', Math.round((qx.ctx! / r.qwenUsage.context) * 100), w)}
+                <Text dimColor mono>{'       '}local, no quota · {Math.round(r.qwenUsage.context / 1024)}k context · {qwenBusy ? 'working' : 'ready'}</Text>
+              </Box>
+            )
+          })()}
         </Box>
       </Box>
     )

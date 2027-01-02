@@ -8,12 +8,12 @@ description: Turn on the Hive workflow for this chat. You (the main model) plan,
 You are the conductor. Spend your own tokens on thinking, never on doing. Keep this workflow until the user says stop.
 
 ## 1. Start
-Load the tools in one call: ToolSearch `select:mcp__hive__plan,mcp__hive__step,mcp__hive__codex,mcp__hive__muse,mcp__hive__antigravity`.
+Load the tools in one call: ToolSearch `select:mcp__hive__plan,mcp__hive__step,mcp__hive__codex,mcp__hive__muse,mcp__hive__antigravity,mcp__hive__qwen`.
 If the user's request is not clear yet, ask before planning.
 
 ## 2. Plan (you)
 First read the newest "Hive live limits" note: it comes with every user message, and every worker's report ends with fresh limits. Decide from it, do not test a worker to find out.
-- FULL: never give it a step before its reset time. Its work goes to the next free worker: Codex, then Muse, then Antigravity, then `sonnet`.
+- FULL: never give it a step before its reset time. Its work goes to the next free worker: Codex, then Muse, then Antigravity, then Qwen (for small tasks only), then `sonnet`.
 - NEARLY OUT: one small task at most, never a big or multi-file one.
 - "no reading": that CLI is missing, signed out or offline. Prefer another worker.
 - If a limit changes mid-task, move the remaining steps before starting them.
@@ -23,6 +23,7 @@ Read only what you need to decide. Call `mcp__hive__plan` with a short title and
 - `codex`, review: also for independent reviews of diffs. Say "review only, edit nothing" and pass `files: []`.
 - `muse`: implements on independent files in parallel with Codex or takes over when Codex is out of quota. Use `effort: "low"` for mechanical edits.
 - `antigravity`: a third implementer or reviewer, on Gemini models. Use it for independent files in parallel, or when Codex or Muse is out of quota.
+- `qwen`: a free local model. Small, exact tickets on one or two files: mechanical edits, tests, simple bug fixes, drafts. Never big multi-file work, design or security-sensitive code.
 - `haiku`: running commands, tests, builds, searches and reading many files. Report back short.
 - `sonnet`: multi-step chores that need judgement but write no product code, such as a migration checklist or doc updates.
 - `opus`: only decisions, design and the final review (you).
@@ -34,6 +35,7 @@ The plan tool returns every model's limits: tell the user them in one line. When
 - **Review**: Codex and Muse review each other. Have Codex review Muse's changes with `files: []` and a task that starts "review only, edit nothing". Have Muse review Codex's changes in `mode: "review"`. Give either worker the diff or files to judge.
 - **Muse** uses `mcp__hive__muse` with `{ task, cwd, step }`, plus `files` for writes. Use `mode: "review"` for read-only work. Write mode is the default and shares file locks with Codex.
 - **Antigravity** uses `mcp__hive__antigravity` with the same arguments as Muse. Its commands have no network, so run installs yourself first. If it says it is not signed in, ask the user to run `agy login`; never handle the login yourself.
+- **Qwen** uses `mcp__hive__qwen` with the same arguments as Muse without `effort`. OFF means its server is not running: start `~/lamq/serve.sh` with a background Bash command when it exists and no Blender or render is running (it takes about 13 GB of memory), and stop it when the task ends; keep each ticket well under its context; always check its diff.
 - **Haiku / Sonnet**: use the Agent tool with `subagent_type` `hive:runner` (Haiku) or `hive:worker` (Sonnet). Start the `description` with the step number, like `S3 run tests`. The pane then tracks it.
 - For your own steps, call `mcp__hive__step` with `running`, then `done`. Delegated steps update themselves.
 

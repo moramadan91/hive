@@ -1,10 +1,10 @@
-export type Owner = 'opus' | 'sonnet' | 'haiku' | 'codex' | 'muse' | 'antigravity'
+export type Owner = 'opus' | 'sonnet' | 'haiku' | 'codex' | 'muse' | 'antigravity' | 'qwen'
 export type StepStatus = 'todo' | 'running' | 'done' | 'failed' | 'skipped'
 export type PlanStep = { title: string; owner: Owner; status: StepStatus; note?: string; startedAt?: number; endedAt?: number }
 // one external worker run started through the hive tools
 export type Ext = {
-  id: string; who: 'codex' | 'muse' | 'antigravity'; step?: number; task: string; startedAt: number; endedAt?: number; ok?: boolean
-  now: string; files: string[]; planned: string[]; cmds: number; tools: number; tokensIn: number; tokensOut: number; model?: string
+  id: string; who: 'codex' | 'muse' | 'antigravity' | 'qwen'; step?: number; task: string; startedAt: number; endedAt?: number; ok?: boolean
+  now: string; files: string[]; planned: string[]; cmds: number; tools: number; tokensIn: number; tokensOut: number; model?: string; ctx?: number
 }
 // one Claude subagent, as $.agent.list reports it
 export type Sub = { id: string; type: string; model: string; label: string; status: string; startedAt: number; endedAt?: number; tokens: number; out: number; step?: number }
@@ -22,6 +22,7 @@ export type Run = {
   codexUsage?: { windows: { label: string; pct: number; resetsAt?: number }[]; plan?: string; credits?: string; at: number }
   museUsage?: { windows: { label: string; pct: number; resetsAt?: number }[]; plan?: string; at: number }
   antigravityUsage?: { windows: { label: string; group: string; pct: number; resetsAt?: number }[]; at: number }
+  qwenUsage?: { context: number; at: number }
   blender?: Blender[]
   // this task: limits and per-model tokens when the plan was set, limits when its last step ended
   endedAt?: number; limits0: Limit[]; limits1?: Limit[]; base: Record<string, Use>; cost0?: number; cost1?: number
